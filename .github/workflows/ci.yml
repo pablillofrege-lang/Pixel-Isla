@@ -55,7 +55,7 @@ jobs:
             if ($LASTEXITCODE) { throw "dumpbin falló con $exe" }
             if ($deps -match 'VCRUNTIME|MSVCP') { throw "$exe necesita Visual C++" }
           }
-      - name: Instalar, abrir y desinstalar
+      - name: Instalar, abrir, actualizar y desinstalar
         run: ./scripts/test-installer.ps1 -Setup (Resolve-Path salida/Pixel-Isla-instalador.exe)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -71,6 +71,14 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Comprobar que la etiqueta es de main y coincide con la versión
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "la etiqueta no coincide con la versión $version" }
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE) { throw 'la etiqueta no está en main' }
       - name: Publicar la versión
         env:
           GH_TOKEN: ${{ github.token }}

@@ -20,7 +20,7 @@ Pixel Isla la cambia por una barra minimalista, al estilo de macOS, y añade una
 2. No está firmado, así que Windows puede avisar de que no reconoce la aplicación. Para seguir: **Más información** y **Ejecutar de todas formas**.
 3. Abre **Pixel Isla** desde el menú Inicio. La barra de Windows se esconde y vuelve al cerrar el programa.
 
-Para que arranque con Windows, actívalo en Ajustes. Se desinstala como cualquier otra aplicación; si la habías conectado con Claude Code o Codex, desconéctalos antes en Ajustes.
+Para que arranque con Windows, actívalo en Ajustes. Se desinstala como cualquier otra aplicación; si la habías conectado con Claude Code, Codex o Antigravity, desconéctalos antes en Ajustes.
 
 > Proyecto personal en desarrollo. Lo uso a diario, pero en otros equipos se ha probado poco.
 
@@ -66,8 +66,8 @@ Las capturas las genera el propio programa con datos de ejemplo.
 
 He rediseñado un proyecto de código abierto a mi medida y a mis necesidades. Partí de **[Muelle](https://github.com/crafter-station/muelle)**, un dock para Windows con licencia MIT de crafter-station y sus colaboradores.
 
-- **De Muelle vienen** la base gráfica, el seguimiento de ventanas, el lector de música, los límites de IA y la base de Ajustes, entre otras piezas.
-- **Lo que he añadido**: la isla con pestañas, la barra que sustituye a la de Windows, el menú Inicio, el Alt+Tab en 3D, el portapapeles, el estante y los controles rápidos.
+- **De Muelle vienen** la base gráfica, el seguimiento de ventanas, la forma de sustituir la barra de Windows, el lector de música, los límites de IA y la base de Ajustes, entre otras piezas.
+- **Lo que he añadido**: la isla con pestañas, una barra rediseñada, el menú Inicio, el Alt+Tab en 3D, el portapapeles, el estante y los controles rápidos.
 
 Parte de la idea y del comportamiento se inspira en programas comerciales que llevan la «isla» y el dock de Apple a Windows. Pixel Isla no tiene relación con ellos. Los avisos de licencia están en [LICENSE](LICENSE) y [NOTICE.md](NOTICE.md).
 

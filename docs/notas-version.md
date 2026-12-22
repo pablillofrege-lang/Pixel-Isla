@@ -1,4 +1,4 @@
-Primera versión con instalador, para Windows 11 de 64 bits.
+Para Windows 11 de 64 bits.
 
 1. Descarga **Pixel-Isla-instalador.exe** y ábrelo.
 2. El instalador no está firmado, así que Windows puede avisar de que no reconoce la aplicación. Para seguir: **Más información** y **Ejecutar de todas formas**.

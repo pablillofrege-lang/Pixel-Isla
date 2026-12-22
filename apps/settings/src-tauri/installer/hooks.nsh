@@ -35,7 +35,11 @@
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro PIXEL_ISLA_STOP
   ; Removes the logon task, which would otherwise point at a deleted file.
+  ; A newer installer runs this uninstaller in place, so $EXEDIR is $INSTDIR;
+  ; the user is updating then, and keeps the choice made in Settings. A real
+  ; uninstall runs from a temporary copy.
   ${If} $UpdateMode <> 1
+  ${AndIf} $EXEDIR != $INSTDIR
   ${AndIf} ${FileExists} "$INSTDIR\pixel-isla.exe"
     ExecWait '"$INSTDIR\pixel-isla.exe" --autostart off'
   ${EndIf}
@@ -43,6 +47,7 @@
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+  ${AndIf} $EXEDIR != $INSTDIR
     SetShellVarContext current
     DeleteRegKey HKCU "Software\PixelIsla"
     ; Settings and web sessions go only if the user ticks the box.

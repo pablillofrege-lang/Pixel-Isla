@@ -37,8 +37,24 @@ if (-not (Get-Process pixel-isla -ErrorAction SilentlyContinue)) {
     throw 'el programa se cerró solo'
 }
 
+'--- actualizar con el programa abierto'
+function Get-Autostart { (Get-ItemProperty 'HKCU:\Software\PixelIsla' -ErrorAction SilentlyContinue).Autostart }
+Start-Process $exe -ArgumentList '--autostart', 'on' -Wait
+if ((Get-Autostart) -ne 1) { throw 'no se activó el arranque con Windows' }
+# Same call as the installer's "uninstall before installing" option.
+Start-Process (Join-Path $dir 'uninstall.exe') -ArgumentList "/S _?=$dir" -Wait
+if (Test-Path $exe) { throw 'la versión anterior no se quitó al actualizar' }
+$p = Start-Process $Setup -ArgumentList '/S' -Wait -PassThru
+if ($p.ExitCode -or -not (Test-Path $exe)) { throw 'no se instaló la versión nueva' }
+if ((Get-Autostart) -ne 1) { throw 'actualizar quitó el arranque con Windows' }
+Start-Process $exe
+Wait-Until { Get-Process pixel-isla -ErrorAction SilentlyContinue } 10 'no abre tras actualizar'
+Start-Sleep 5
+
 '--- desinstalar con el programa abierto'
 Start-Process (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait
 Wait-Until { -not (Test-Path $exe) } 40 'la desinstalación no quitó el programa'
 Wait-Until { -not (Get-Process pixel-isla -ErrorAction SilentlyContinue) } 10 'quedó un proceso abierto'
-'Instalación, apertura y desinstalación correctas'
+if ($null -ne (Get-Autostart)) { throw 'quedó activado el arranque con Windows' }
+if (Get-ScheduledTask | Where-Object { $_.Actions.Execute -like '*pixel-isla.exe*' }) { throw 'quedó la tarea de inicio' }
+'Instalación, apertura, actualización y desinstalación correctas'
