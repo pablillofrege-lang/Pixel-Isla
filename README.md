@@ -14,7 +14,15 @@ Pixel Isla la cambia por una barra minimalista, al estilo de macOS, y añade una
 
 ![Pestaña Agentes de la isla](docs/capturas/agentes.png)
 
-> Proyecto personal en desarrollo. Lo uso a diario en mi PC, pero no tiene instalador ni versiones publicadas.
+## Instalar
+
+1. **[Descarga el instalador](https://github.com/pablillofrege-lang/Pixel-Isla/releases/latest/download/Pixel-Isla-instalador.exe)** y ábrelo. Hace falta Windows 11 de 64 bits; no pide permisos de administrador.
+2. No está firmado, así que Windows puede avisar de que no reconoce la aplicación. Para seguir: **Más información** y **Ejecutar de todas formas**.
+3. Abre **Pixel Isla** desde el menú Inicio. La barra de Windows se esconde y vuelve al cerrar el programa.
+
+Para que arranque con Windows, actívalo en Ajustes. Se desinstala como cualquier otra aplicación; si la habías conectado con Claude Code o Codex, desconéctalos antes en Ajustes.
+
+> Proyecto personal en desarrollo. Lo uso a diario, pero en otros equipos se ha probado poco.
 
 ## Rendimiento
 
@@ -54,16 +62,14 @@ No es una comparación entre iguales: el Explorador lleva también el escritorio
 
 Las capturas las genera el propio programa con datos de ejemplo.
 
-## De dónde sale
-
-No está hecho desde cero:
-
-- **Parte del código viene de [Muelle](https://github.com/crafter-station/muelle)**, un dock para Windows con licencia MIT de crafter-station y sus colaboradores. De ahí salen la base gráfica, el seguimiento de ventanas, el lector de música y los límites de IA, entre otras piezas. Los avisos de licencia están en [LICENSE](LICENSE) y [NOTICE.md](NOTICE.md).
-- **La idea y buena parte del comportamiento se inspiran en programas comerciales** que llevan la «isla» y el dock de Apple a Windows. Pixel Isla no tiene relación con ellos.
-
 ## Cómo se ha hecho
 
-He dirigido el proyecto con agentes de IA: yo decidía qué tenía que hacer el programa, elegía entre diseños, lo probaba en mi PC y señalaba los fallos; los agentes escribían el código y otros distintos lo revisaban. Me interesaba comprobar hasta dónde se puede llegar así con un programa de escritorio de verdad, que toca partes delicadas de Windows.
+He rediseñado un proyecto de código abierto a mi medida y a mis necesidades. Partí de **[Muelle](https://github.com/crafter-station/muelle)**, un dock para Windows con licencia MIT de crafter-station y sus colaboradores.
+
+- **De Muelle vienen** la base gráfica, el seguimiento de ventanas, el lector de música, los límites de IA y la base de Ajustes, entre otras piezas.
+- **Lo que he añadido**: la isla con pestañas, la barra que sustituye a la de Windows, el menú Inicio, el Alt+Tab en 3D, el portapapeles, el estante y los controles rápidos.
+
+Parte de la idea y del comportamiento se inspira en programas comerciales que llevan la «isla» y el dock de Apple a Windows. Pixel Isla no tiene relación con ellos. Los avisos de licencia están en [LICENSE](LICENSE) y [NOTICE.md](NOTICE.md).
 
 ## Cómo está por dentro
 
@@ -87,7 +93,7 @@ cd ../..
 cargo build --release -p pixel-isla -p pixel-isla-ajustes
 ```
 
-Los dos programas quedan en `target\release`. Las pruebas se pasan con `cargo test --workspace` y, dentro de `apps/settings`, con `pnpm test`.
+Los dos programas quedan en `target\release`. Para crear el instalador: `scripts/build-installer.ps1`. Las pruebas se pasan con `cargo test --workspace` y, dentro de `apps/settings`, con `pnpm test`.
 
 ## Usar
 
@@ -103,9 +109,9 @@ No hay cuentas ni telemetría. El widget de límites de IA viene encendido: lee 
 
 ## Qué falta
 
-- Probarlo en otros equipos: solo se ha usado en los míos.
+- Probarlo en más equipos.
 - La conexión con el agente Hermes y el uso del móvil como mando.
-- Un instalador firmado. Para leer las notificaciones de Windows hay que registrar antes una identidad local ([cómo se hace](docs/isla-identidad.md)).
+- Firmar el instalador, para que Windows no avise al abrirlo. Para leer las notificaciones de Windows hay que registrar antes una identidad local ([cómo se hace](docs/isla-identidad.md)).
 
 ## Licencia
 

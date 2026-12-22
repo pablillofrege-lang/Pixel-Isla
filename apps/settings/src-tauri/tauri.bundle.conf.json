@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "pablillofrege-lang",
+    "homepage": "https://github.com/pablillofrege-lang/Pixel-Isla",
+    "shortDescription": "Isla y barra de tareas para Windows 11",
+    "category": "Utility",
+    "licenseFile": "../../../LICENSE",
+    "externalBin": ["binaries/pixel-isla"],
+    "resources": {
+      "../../../LICENSE": "LICENSE",
+      "../../../NOTICE.md": "NOTICE.md",
+      "../../../assets/fonts/OFL.txt": "OFL.txt"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "installer/hooks.nsh",
+        "installMode": "currentUser",
+        "languages": ["English", "Spanish"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}
