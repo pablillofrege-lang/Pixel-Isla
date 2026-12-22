@@ -1,12 +1,33 @@
 # Pixel Isla
 
-Una isla flotante y una barra de tareas propia para Windows 11, escritas en Rust.
+**¿Cansado de tu barra de tareas de Windows?**
 
-La isla vive en el borde de arriba de la pantalla: enseña la música, los avisos y lo que está pasando en el PC, y se abre en una tarjeta con pestañas al acercar el ratón. La barra, abajo, sustituye a la de Windows mientras el programa está abierto.
+Pixel Isla la cambia por una barra minimalista, al estilo de macOS, y añade una isla arriba con lo que necesitas durante el día: música, avisos, portapapeles, temporizador y tus agentes de IA. Todo a mano, sin cambiar de ventana.
+
+- **Minimalista**: una barra flotante y una isla que solo se abre cuando acercas el ratón.
+- **Ligera**: unos 18 MB de memoria en reposo.
+- **Para el día a día**: lo que usas a todas horas, siempre a la vista o a un gesto del ratón.
+- **Totalmente personalizable**: forma, tamaño, colores, temas, widgets, pestañas y atajos.
+- **Código abierto**, con licencia MIT y escrita en Rust.
+
+![Barra de tareas](docs/capturas/barra.png)
 
 ![Pestaña Agentes de la isla](docs/capturas/agentes.png)
 
 > Proyecto personal en desarrollo. Lo uso a diario en mi PC, pero no tiene instalador ni versiones publicadas.
+
+## Rendimiento
+
+![Pixel Isla usa 18 MB de memoria en reposo; el Explorador de Windows, 76 MB](docs/capturas/rendimiento.png)
+
+| En reposo | Pixel Isla | Explorador de Windows |
+|---|---:|---:|
+| Memoria privada | 16-18 MB | 75-77 MB |
+| Memoria reservada | 70-73 MB | 315-317 MB |
+
+Son seis medidas en 47 segundos, en un solo equipo (Windows 11, Ryzen 7 7800X3D, 32 GB), con la isla y la barra abiertas y sin la ventana de Ajustes. En ese rato gastó un 0,13 % de un núcleo del procesador.
+
+No es una comparación entre iguales: el Explorador lleva también el escritorio y las carpetas, y **sigue abierto con Pixel Isla**. Usarla no libera esa memoria, le suma la suya. Para medirlo en tu PC, con el programa abierto: `scripts/measure.ps1`.
 
 ## Qué hace
 
@@ -31,9 +52,7 @@ La isla vive en el borde de arriba de la pantalla: enseña la música, los aviso
 | **Portapapeles** | **Ajustes** |
 | ![Portapapeles](docs/capturas/portapapeles.png) | ![Ventana de Ajustes](docs/capturas/ajustes.png) |
 
-![Barra de tareas](docs/capturas/barra.png)
-
-Las imágenes las genera el propio programa con datos de ejemplo.
+Las capturas las genera el propio programa con datos de ejemplo.
 
 ## De dónde sale
 
