@@ -1,0 +1,7 @@
+/target
+/target-*
+node_modules/
+dist/
+/.cargo/config.toml
+*.log
+vista-previa/

@@ -1,0 +1,12 @@
+[package]
+name = "pixel-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pixel-config = { path = "../pixel-config" }
+serde_json.workspace = true
+
+[lints]
+workspace = true
