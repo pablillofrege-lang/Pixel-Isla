@@ -41,6 +41,7 @@ No es una comparación entre iguales: el Explorador lleva también el escritorio
 
 **Isla**
 - Música con carátula, visualizador y letras.
+- Logo y color de la web que suena en el navegador (Netflix, YouTube, Twitch…).
 - Avisos de volumen, brillo, bloqueo de mayúsculas, Bluetooth, batería y descargas.
 - Seguimiento de agentes de IA (Claude Code, Codex, Antigravity): qué hacen y cuándo esperan respuesta.
 - Portapapeles cifrado, estante para archivos, controles rápidos, capturas y grabación de pantalla.
@@ -106,6 +107,8 @@ La configuración está en `%APPDATA%\PixelIsla\config.json` y el registro, en `
 ## Privacidad
 
 No hay cuentas ni telemetría. El widget de límites de IA viene encendido: lee la sesión que Claude Code, Codex y las demás herramientas guardan en el PC y pregunta el consumo a su propio servicio. Se apaga en Ajustes. La lista de servicios externos está en [NOTICE.md](NOTICE.md).
+
+Para enseñar el logo de la web que suena, también encendido de serie, lee la barra de direcciones del navegador y pide el logo a esa misma web. Solo usa el nombre de la web, lo guarda en memoria y no lo manda a nadie más. Se apaga en Ajustes.
 
 ## Qué falta
 

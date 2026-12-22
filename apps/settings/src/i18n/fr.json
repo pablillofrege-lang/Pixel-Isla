@@ -126,6 +126,8 @@
   "islandIdleNextEvent": "Prochain événement",
   "islandTitleInPill": "Écrire le titre de la chanson dans la capsule",
   "islandTitleInPillHint": "Ajoute le titre à côté de la pochette et, s’il y a la place, l’artiste. La capsule s’allonge ce qu’il faut.",
+  "islandSiteLogo": "Afficher le logo du site en cours de lecture",
+  "islandSiteLogoHint": "Quand un contenu est lu dans le navigateur (Netflix, YouTube…), l’île affiche le logo et la couleur de ce site. Pour savoir lequel, elle lit la barre d’adresse et demande le logo au site lui-même. Elle n’enregistre pas ce que vous regardez.",
   "islandHudReplaceVolume": "Supprimer l’affichage du volume de Windows",
   "islandHudReplaceVolumeHint": "Pour qu’il n’y ait pas deux messages à la fois en changeant le volume ou la luminosité : il ne reste que celui de l’îlot.",
   "islandHudBrightness": "Luminosité",

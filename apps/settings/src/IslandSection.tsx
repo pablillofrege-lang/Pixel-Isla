@@ -144,6 +144,8 @@ export function IslandSection({ texts: t, island, onChange, screens }: IslandSec
           onChange={(showLyrics) => onChange({ music: { showLyrics } })} />
         <ToggleRow label={t.islandTitleInPill} hint={t.islandTitleInPillHint} checked={island.music.titleInPill}
           onChange={(titleInPill) => onChange({ music: { titleInPill } })} />
+        <ToggleRow label={t.islandSiteLogo} hint={t.islandSiteLogoHint} checked={island.music.siteLogo}
+          onChange={(siteLogo) => onChange({ music: { siteLogo } })} />
         <SegRow<LyricsDrawerLook>
           label={t.islandLyricsLook}
           hint={t.islandLyricsLookHint}

@@ -27,6 +27,12 @@ const MAX_HTML_BYTES: usize = 128 * 1024;
 const MAX_FAVICON_DIM: u32 = 512;
 const FAVICON_CACHE_SIDE: u32 = 64;
 const MAX_REDIRECTS: usize = 3;
+/// Some covers of large sites announce their icons far down.
+const MAX_SITE_HTML_BYTES: u64 = 512 * 1024;
+const MAX_LOGO_LINKS: usize = 4;
+const LOGO_SIDE: u32 = 256;
+/// Enough for the largest card: no need to look for a better one.
+const GOOD_LOGO: u32 = 120;
 const WEB_ICON_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 const WEB_ICON_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -306,6 +312,14 @@ fn html_attr(tag: &str, attr_name: &str) -> Option<String> {
 /// Extracts raster favicon URLs from `<link rel="...icon..." href="...">` tags
 /// in `html`, resolved against `page_url` without downgrading HTTPS to HTTP.
 fn extract_icon_links(html: &str, page_url: &Url) -> Vec<String> {
+    sized_icon_links(html, page_url)
+        .into_iter()
+        .map(|(url, _)| url)
+        .collect()
+}
+
+/// The same links with the side in pixels each one announces.
+fn sized_icon_links(html: &str, page_url: &Url) -> Vec<(String, Option<u32>)> {
     let mut preferred = Vec::new();
     let mut fallback = Vec::new();
     let lower = html.to_ascii_lowercase();
@@ -356,13 +370,18 @@ fn extract_icon_links(html: &str, page_url: &Url) -> Vec<String> {
         if path_lower.ends_with(".svg") {
             continue;
         }
+        let side = html_attr(tag, "sizes").and_then(|sizes| {
+            let sides = sizes.split(|c: char| !c.is_ascii_digit());
+            sides.filter_map(|side| side.parse().ok()).max()
+        });
+        let known = |list: &[(String, Option<u32>)], url: &str| list.iter().any(|(u, _)| u == url);
         let url_str = resolved.to_string();
         if path_lower.ends_with(".png") || rel.to_ascii_lowercase().contains("apple-touch-icon") {
-            if !preferred.contains(&url_str) {
-                preferred.push(url_str);
+            if !known(&preferred, &url_str) {
+                preferred.push((url_str, side));
             }
-        } else if !fallback.contains(&url_str) {
-            fallback.push(url_str);
+        } else if !known(&fallback, &url_str) {
+            fallback.push((url_str, side));
         }
     }
     preferred.extend(fallback);
@@ -478,6 +497,136 @@ fn fetch_favicon_inner(origin: &WebOrigin) -> Option<(Vec<u8>, IconImage)> {
         }
     }
     None
+}
+
+/// `false` for the addresses of this PC and of the home network: a site has no
+/// business sending us there.
+fn is_public(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.domain().is_some_and(|host| {
+            let ending = host
+                .trim_end_matches('.')
+                .rsplit_once('.')
+                .map(|(_, end)| end);
+            ending.is_some_and(|end| {
+                !["local", "localhost", "lan", "home", "internal", "arpa"]
+                    .iter()
+                    .any(|local| end.eq_ignore_ascii_case(local))
+            })
+        })
+}
+
+/// Redirects of a public site: itself or a part of it, always encrypted.
+fn site_redirect_allowed(host: &str, target: &Url) -> bool {
+    let same = target.host_str().is_some_and(|to| {
+        let to = to.to_ascii_lowercase();
+        to == host || to.strip_suffix(host).is_some_and(|sub| sub.ends_with('.'))
+    });
+    target.scheme() == "https" && same
+}
+
+/// The addresses worth asking for a large logo, the largest first.
+fn logo_candidates(base: &str, links: Vec<(String, Option<u32>)>) -> Vec<String> {
+    let mut links: Vec<(String, u32)> = links
+        .into_iter()
+        .map(|(url, side)| {
+            // Icons for phones measure 180 unless they say otherwise.
+            let phone = url.contains("apple-touch");
+            (url, side.unwrap_or(if phone { 180 } else { 60 }))
+        })
+        .filter(|(url, side)| {
+            *side <= MAX_FAVICON_DIM && Url::parse(url).is_ok_and(|url| is_public(&url))
+        })
+        .collect();
+    links.sort_by_key(|(_, side)| std::cmp::Reverse(*side));
+    links.truncate(MAX_LOGO_LINKS);
+    let mut urls: Vec<String> = links.into_iter().map(|(url, _)| url).collect();
+    for path in ["apple-touch-icon.png", "favicon.ico"] {
+        let url = format!("{base}/{path}");
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+/// The largest logo a public site offers, for the music card. It blocks: the
+/// caller has its own thread with COM initialized. No cookies, nothing about
+/// what is being watched, and nothing is saved on disk.
+pub fn fetch_site_logo(host: &str) -> Option<IconImage> {
+    let base = format!("https://{host}");
+    let own = host.to_owned();
+    let client = |policy| {
+        Client::builder()
+            .timeout(Duration::from_secs(5))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .https_only(true)
+            .redirect(policy)
+            .build()
+            .ok()
+    };
+    let page = client(Policy::custom(move |attempt| {
+        if attempt.previous().len() < MAX_REDIRECTS && site_redirect_allowed(&own, attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    }))?;
+    let links = page
+        .get(format!("{base}/"))
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .ok()
+        .and_then(|response| {
+            let url = response.url().clone();
+            let mut html = Vec::new();
+            response
+                .take(MAX_SITE_HTML_BYTES)
+                .read_to_end(&mut html)
+                .ok()?;
+            Some(sized_icon_links(&String::from_utf8_lossy(&html), &url))
+        })
+        .unwrap_or_default();
+    // The icons of a site are often on another server.
+    let assets = client(Policy::custom(|attempt| {
+        if attempt.previous().len() < MAX_REDIRECTS && is_public(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    }))?;
+    let mut best: Option<IconImage> = None;
+    for url in logo_candidates(&base, links) {
+        let Some(image) = download_logo(&assets, &url) else {
+            continue;
+        };
+        let side = |image: &IconImage| image.width.max(image.height);
+        if best.as_ref().is_none_or(|best| side(&image) > side(best)) {
+            best = Some(image);
+        }
+        if best.as_ref().is_some_and(|best| side(best) >= GOOD_LOGO) {
+            break;
+        }
+    }
+    best
+}
+
+fn download_logo(client: &Client, url: &str) -> Option<IconImage> {
+    let response = client
+        .get(url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .ok()?;
+    let mut bytes = Vec::new();
+    response
+        .take((MAX_FAVICON_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_FAVICON_BYTES {
+        return None;
+    }
+    let pixels = u64::from(MAX_FAVICON_DIM) * u64::from(MAX_FAVICON_DIM);
+    pixel_shell::imagery::decode(&bytes, LOGO_SIDE, pixels)
 }
 
 /// Memory + disk cache of web favicons; fetches missing icons asynchronously
@@ -787,6 +936,36 @@ mod tests {
                 .is_none()
         );
         assert_eq!((disk_reads, fetches), (2, 2));
+    }
+
+    #[test]
+    fn logos_come_from_the_site_or_another_public_server_the_largest_first() {
+        let ok =
+            |url: &str| Url::parse(url).is_ok_and(|url| site_redirect_allowed("tele.es", &url));
+        assert!(ok("https://tele.es/inicio") && ok("https://www.tele.es/"));
+        assert!(!ok("http://www.tele.es/") && !ok("https://mitele.es/"));
+        let link = |url: &str, side| (url.to_owned(), side);
+        let urls = logo_candidates(
+            "https://tele.es",
+            vec![
+                link("https://cdn.es/32.png", Some(32)),
+                link("https://cdn.es/192.png", Some(192)),
+                link("https://cdn.es/1024.png", Some(1024)),
+                link("https://cdn.es/apple-touch-icon.png", None),
+                link("https://192.168.1.1/x.png", Some(180)),
+                link("https://router.local/x.png", Some(180)),
+            ],
+        );
+        assert_eq!(
+            urls,
+            [
+                "https://cdn.es/192.png",
+                "https://cdn.es/apple-touch-icon.png",
+                "https://cdn.es/32.png",
+                "https://tele.es/apple-touch-icon.png",
+                "https://tele.es/favicon.ico",
+            ]
+        );
     }
 
     #[test]

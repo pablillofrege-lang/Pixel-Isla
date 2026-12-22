@@ -126,6 +126,8 @@
   "islandIdleNextEvent": "Próximo evento",
   "islandTitleInPill": "Escribir el título de la canción en la cápsula",
   "islandTitleInPillHint": "Añade el título junto a la carátula y, si cabe, el artista. La cápsula se alarga lo necesario.",
+  "islandSiteLogo": "Mostrar el logo de la web que suena",
+  "islandSiteLogoHint": "Si suena algo en el navegador (Netflix, YouTube…), la isla muestra el logo y el color de esa web. Para saber cuál es, lee la barra de direcciones y pide el logo a la propia web. No guarda qué estás viendo.",
   "islandHudReplaceVolume": "Quitar el aviso de volumen de Windows",
   "islandHudReplaceVolumeHint": "Así no salen dos avisos a la vez al cambiar el volumen o el brillo: queda solo el de la isla.",
   "islandHudBrightness": "Brillo",

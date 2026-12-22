@@ -117,6 +117,7 @@ export interface IslandMusic {
   visualizer: boolean;
   visualizerStyle: VisualizerStyle;
   albumColors: boolean;
+  siteLogo: boolean;
   titleInPill: boolean;
   progress: IslandProgress;
   mediaSourceMode: MediaSourceMode;
@@ -502,6 +503,7 @@ export const DEFAULT_ISLAND: IslandConfig = {
     visualizer: true,
     visualizerStyle: "pixels",
     albumColors: true,
+    siteLogo: true,
     titleInPill: true,
     progress: "wave",
     mediaSourceMode: "all",

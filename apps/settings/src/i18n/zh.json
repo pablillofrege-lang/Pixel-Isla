@@ -126,6 +126,8 @@
   "islandIdleNextEvent": "下一个事件",
   "islandTitleInPill": "在胶囊中显示歌曲标题",
   "islandTitleInPillHint": "在封面旁加上标题，空间够时加上艺术家。胶囊会相应拉长。",
+  "islandSiteLogo": "显示正在播放的网站标志",
+  "islandSiteLogoHint": "浏览器播放内容时（Netflix、YouTube 等），灵动岛会显示该网站的标志和颜色。为了识别网站，它会读取地址栏，并直接向该网站获取标志。不会保存你正在观看的内容。",
   "islandHudReplaceVolume": "隐藏 Windows 音量提示",
   "islandHudReplaceVolumeHint": "这样调节音量或亮度时不会同时出现两个提示，只保留岛上的那个。",
   "islandHudBrightness": "亮度",

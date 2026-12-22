@@ -70,6 +70,7 @@ use crate::{
         scene::{Tint, dwm_period},
     },
     media::{Control, Track, Watch},
+    media_site,
 };
 
 const GLYPH: char = '\u{E8D6}';
@@ -196,6 +197,13 @@ fn square(image: &IconImage) -> Cow<'_, IconImage> {
 /// Only the square cover: `artwork` is the round one of the menu bar.
 fn art(track: &Track) -> Option<Cow<'_, IconImage>> {
     track.cover.as_deref().map(square)
+}
+
+/// The corner of the cover: the website, or else the player.
+fn corner<'a>(track: Option<&'a Track>, badge: &'a Badge) -> Option<&'a IconImage> {
+    track
+        .and_then(|track| track.site_badge.as_deref())
+        .or(badge.image.as_ref())
 }
 
 /// The cover over the whole canvas, or a plain square in its place.
@@ -669,7 +677,7 @@ impl Music {
         if art_changed(&old, &new) {
             cx.effects.push(Effect::Invalidate(Part::Pill));
         }
-        if old.cover != new.cover {
+        if old.cover != new.cover || old.brand != new.brand {
             self.backdrop = None;
             cx.effects.push(Effect::Invalidate(Part::Backdrop));
         }
@@ -698,6 +706,9 @@ impl Music {
                 cx.effects
                     .push(Effect::Invalidate(Part::Card(TabId::Music)));
                 return Err(error);
+            }
+            if old.source != new.source || old.site_badge != new.site_badge {
+                card.set_badge(gfx, corner(self.track.as_ref(), &self.badge))?;
             }
             if old.source != new.source || old.playing != new.playing {
                 // A player opens its audio session when it starts to play.
@@ -903,6 +914,7 @@ impl Module for Music {
         self.hwnd = cx.shared.hwnd;
         let window = self.hwnd.0 as isize;
         self.badge.window.store(window, Ordering::Release);
+        media_site::set_enabled(cx.shared.config.music.site_logo);
         self.watch = Some(
             Watch::start_with_cover(self.hwnd, MSG_MEDIA)
                 .context("no se pudo crear el hilo de la música")?,
@@ -935,7 +947,7 @@ impl Module for Music {
                 if self.badge.take(source.unwrap_or_default())
                     && let Some(card) = &mut self.card
                 {
-                    card.set_badge(&cx.shared.gfx, self.badge.image.as_ref())?;
+                    card.set_badge(&cx.shared.gfx, corner(self.track.as_ref(), &self.badge))?;
                 }
                 Ok(())
             }
@@ -1002,7 +1014,7 @@ impl Module for Music {
         }
         card_look.ink = self.cover_ink().unwrap_or(card_look.ink);
         let mut card = Card::build(gfx, card_look, size, track, self.volume, now)?;
-        card.set_badge(gfx, self.badge.image.as_ref())?;
+        card.set_badge(gfx, corner(self.track.as_ref(), &self.badge))?;
         if cx.shared.config.music.show_lyrics
             && let (Some(lyrics), Some(timeline)) = (&self.lyrics, track.timeline)
         {
@@ -1143,7 +1155,12 @@ impl Module for Music {
             return Ok(None);
         }
         if self.backdrop.is_none()
-            && let Some(cover) = self.track.as_ref().and_then(art)
+            && let Some(track) = &self.track
+            && let Some(cover) = track
+                .brand
+                .as_deref()
+                .map(Cow::Borrowed)
+                .or_else(|| art(track))
         {
             self.backdrop = cover_tint(&cx.shared.gfx, &cover)?;
         }

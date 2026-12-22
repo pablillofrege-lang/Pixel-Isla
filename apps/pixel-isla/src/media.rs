@@ -5,7 +5,7 @@ use pixel_shell::{icons::IconImage, imagery};
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
@@ -28,10 +28,14 @@ use windows::{
 };
 use windows_future::IAsyncOperation;
 
+use crate::media_site::{self, Ask, Known};
+
 const SESSION: u8 = 1;
 const TRACK: u8 = 2;
 const PLAYBACK: u8 = 4;
 const TIMELINE: u8 = 8;
+/// The website of the track, or its logo, has been found.
+const SITE: u8 = 16;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A local monotonic anchor, advanced without querying the player on each tick.
@@ -106,6 +110,10 @@ pub struct Track {
     pub next: bool,
     pub artwork: Option<Arc<IconImage>>,
     pub cover: Option<Arc<IconImage>>,
+    /// The logo of the website, for the corner of a cover that is its own.
+    pub site_badge: Option<Arc<IconImage>>,
+    /// The colour of the website, when its logo is the cover.
+    pub brand: Option<Arc<IconImage>>,
     pub timeline: Option<Timeline>,
 }
 
@@ -129,6 +137,31 @@ impl Track {
                 (None, None) => true,
                 _ => false,
             }
+            && self.site_badge == other.site_badge
+            && self.brand == other.brand
+    }
+}
+
+impl Track {
+    /// What the page did not tell: its logo instead of the missing cover, or
+    /// else in the corner of the one it has. When a page tells nothing, Chrome
+    /// may send its own icon as the cover, square and with clear corners: that
+    /// one is not kept.
+    fn dress(&mut self, Known { site, page_title }: &Known) {
+        let stand_in = *page_title
+            && self.artist.is_empty()
+            && site.cover.is_some()
+            && self
+                .cover
+                .as_ref()
+                .is_some_and(|cover| cover.width == cover.height && cover.bgra.get(3) == Some(&0));
+        if self.cover.is_some() && !stand_in {
+            self.site_badge = Some(Arc::clone(&site.badge));
+        } else if let Some(cover) = &site.cover {
+            self.artwork = Some(Arc::new(imagery::circular((**cover).clone())));
+            self.cover = Some(Arc::clone(cover));
+            self.brand.clone_from(&site.brand);
+        }
     }
 }
 
@@ -146,6 +179,16 @@ impl Track {
             ..Default::default()
         }
     }
+}
+
+/// What plays now, once its site has had time to arrive. For the previews.
+#[cfg(test)]
+pub fn playing_now() -> Option<Track> {
+    // No window has this handle: posting to it fails without effect.
+    let watch = Watch::start_with_cover(HWND(0x7fff_fff1 as *mut _), 0)?;
+    watch.show_progress(true);
+    thread::sleep(Duration::from_secs(6));
+    watch.snapshot()
 }
 
 fn fallback_artwork() -> Option<&'static Arc<IconImage>> {
@@ -310,6 +353,11 @@ impl Watch {
         }
     }
 
+    /// Reads the track again, after a change in the settings.
+    pub fn refresh(&self) {
+        self.events.mark(TRACK);
+    }
+
     pub fn send(&self, track: &Track, control: Control) {
         if self.commands.try_send((track.generation, control)).is_ok() {
             self.events.mark(0);
@@ -364,6 +412,10 @@ struct Current {
     artwork: Option<Arc<IconImage>>,
     cover: Option<Arc<IconImage>>,
     with_cover: bool,
+    site: Option<Known>,
+    playing: bool,
+    /// The number of the last search for the site: the ones before give up.
+    search: Arc<AtomicU64>,
 }
 
 impl Current {
@@ -397,6 +449,9 @@ impl Current {
             artwork: None,
             cover: None,
             with_cover: false,
+            site: None,
+            playing: false,
+            search: Arc::default(),
         }
     }
 
@@ -432,6 +487,38 @@ impl Current {
                 self.cover = cover;
             }
         }
+    }
+
+    fn recall_site(&mut self) {
+        self.site = media_site::known(&self.ask());
+    }
+
+    fn ask(&self) -> Ask {
+        Ask {
+            source: self.source.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+        }
+    }
+
+    /// `true` when it has just gone from anything else to playing.
+    fn started(&mut self) -> bool {
+        let info = self.session.GetPlaybackInfo();
+        let playing = info
+            .and_then(|info| info.PlaybackStatus())
+            .is_ok_and(|status| status == Status::Playing);
+        !std::mem::replace(&mut self.playing, playing) && playing
+    }
+
+    fn search_site(&self, events: &Events) {
+        let mine = self.search.fetch_add(1, Ordering::AcqRel) + 1;
+        let (search, events) = (Arc::clone(&self.search), events.clone());
+        media_site::look_up(
+            self.ask(),
+            self.site.clone(),
+            move || search.load(Ordering::Acquire) == mine,
+            move || events.mark(SITE),
+        );
     }
 
     fn watch_timeline(&mut self, enabled: bool, events: &Events) {
@@ -480,7 +567,7 @@ impl Current {
                 )
             })
             .flatten();
-        Some(Track {
+        let mut track = Track {
             generation,
             title: self.title.clone(),
             artist: self.artist.clone(),
@@ -498,7 +585,12 @@ impl Current {
                     controls.IsPlayEnabled()
                 }
                 .unwrap_or(false),
-        })
+            ..Default::default()
+        };
+        if let Some(site) = &self.site {
+            track.dress(site);
+        }
+        Some(track)
     }
 
     fn command(&self, control: Control) {
@@ -551,6 +643,7 @@ impl Current {
 
 impl Drop for Current {
     fn drop(&mut self) {
+        self.search.fetch_add(1, Ordering::AcqRel);
         if let Some(token) = self.track_event {
             let _ = self.session.RemoveMediaPropertiesChanged(token);
         }
@@ -614,6 +707,17 @@ fn run(
                 && let Some(current) = &mut current
             {
                 current.update_track();
+                current.started();
+                current.recall_site();
+                current.search_site(events);
+            } else if let Some(current) = &mut current {
+                if dirty & SITE != 0 {
+                    current.recall_site();
+                }
+                // Playing again, maybe now with its tab in front.
+                if dirty & PLAYBACK != 0 && current.started() && current.site.is_none() {
+                    current.search_site(events);
+                }
             }
             let latest = current
                 .as_ref()
@@ -772,6 +876,64 @@ mod native_probe {
             bgra: vec![0, 0, 0, 255],
         }));
         assert!(!base.same_content(&with_cover));
+    }
+
+    #[test]
+    fn a_site_fills_the_missing_cover_or_only_signs_the_one_there_is() {
+        let picture = |side: u32| {
+            Arc::new(IconImage {
+                width: side,
+                height: side,
+                bgra: vec![255; (side * side * 4) as usize],
+            })
+        };
+        let site = media_site::Site {
+            cover: Some(picture(4)),
+            badge: picture(2),
+            brand: Some(picture(3)),
+        };
+        let known = |site: &media_site::Site, page_title| Known {
+            site: Arc::new(media_site::Site {
+                cover: site.cover.clone(),
+                badge: site.badge.clone(),
+                brand: site.brand.clone(),
+            }),
+            page_title,
+        };
+        let mut bare = Track::default();
+        bare.dress(&known(&site, true));
+        assert!(bare.cover == site.cover && bare.brand == site.brand);
+        assert!(bare.artwork.is_some() && bare.site_badge.is_none());
+
+        let own = Some(picture(8));
+        let mut covered = Track {
+            cover: own.clone(),
+            ..Default::default()
+        };
+        assert!(!covered.same_content(&bare));
+        // With nothing told by the page, one with clear corners is Chrome's icon.
+        let mut icon = (*picture(8)).clone();
+        icon.bgra[..4].fill(0);
+        let mut stand_in = covered.clone();
+        stand_in.cover = Some(Arc::new(icon));
+        stand_in.dress(&known(&site, true));
+        assert!(stand_in.cover == site.cover && stand_in.site_badge.is_none());
+        let mut radio = covered.clone();
+        radio.dress(&known(&site, true));
+        assert!(radio.cover == own);
+
+        covered.dress(&known(&site, false));
+        assert!(covered.cover == own && covered.brand.is_none());
+        assert_eq!(covered.site_badge.as_ref(), Some(&site.badge));
+
+        // A logo too small for the card changes nothing.
+        let small = media_site::Site {
+            cover: None,
+            ..site
+        };
+        let mut bare = Track::default();
+        bare.dress(&known(&small, true));
+        assert!(bare == Track::default());
     }
 
     #[test]

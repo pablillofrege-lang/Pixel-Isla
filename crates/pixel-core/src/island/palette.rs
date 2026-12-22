@@ -69,6 +69,24 @@ pub fn cover_colour(bgra: &[u8], width: u32, height: u32) -> Option<[u8; 3]> {
     (weights > 0.0).then(|| dot_colour(sum.map(|total| (total / weights).round() as u8)))
 }
 
+/// The colour of a logo: the mean of its pixels, in which only the vivid and
+/// light ones count. `None` for a grey, black or white one.
+#[must_use]
+pub fn brand_colour(bgra: &[u8]) -> Option<[u8; 3]> {
+    let pixels = bgra.as_chunks::<4>().0;
+    let (mut sum, mut weights) = ([0.0_f32; 3], 0.0_f32);
+    for [b, g, r, a] in pixels {
+        let (max, min) = (*r.max(g).max(b), *r.min(g).min(b));
+        let saturation = f32::from(max - min) / f32::from(max.max(60));
+        let weight = saturation * saturation * f32::from(max) / 255.0 * f32::from(*a) / 255.0;
+        for (total, channel) in sum.iter_mut().zip([r, g, b]) {
+            *total += f32::from(*channel) * weight;
+        }
+        weights += weight;
+    }
+    (weights > pixels.len() as f32 * 0.01).then(|| sum.map(|total| (total / weights).round() as u8))
+}
+
 /// Size of the picture `backdrop` paints. The compositor stretches it over the
 /// whole shape, so it only needs enough steps for the shade at the bottom.
 pub const BACKDROP_SIZE: (u32, u32) = (64, 48);

@@ -3,6 +3,7 @@
 //! two scales. No windows.
 //!
 //! Run, with an optional cover picture in `ISLA_COVER`:
+//! With `ISLA_EN_VIVO=1`, «sonando» shows what this PC plays at that moment.
 //! `ISLA_OUT=vista-previa/franja_musica cargo test -p pixel-isla render_franja_musica -- --ignored --nocapture`
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -38,7 +39,10 @@ use super::{
     preview_tanda_a::Camera,
     scene::{Fade, Layer, Scene},
 };
-use crate::{gfx::Gfx, media::Track};
+use crate::{
+    gfx::Gfx,
+    media::{Track, playing_now},
+};
 
 const STAGE: (u32, u32) = (620, 260);
 const NO_FADE: Fade = Fade { delay_ms: 0, ms: 0 };
@@ -172,6 +176,7 @@ fn render_franja_musica() -> Result<()> {
 
     let cover = Arc::new(cover()?);
     let mut effects = Vec::new();
+    let live = std::env::var_os("ISLA_EN_VIVO").and_then(|_| playing_now());
     for (shape, m) in [("muesca", notch), ("isla", island)] {
         let config = IslandConfig {
             shape: match m.shape {
@@ -235,6 +240,11 @@ fn render_franja_musica() -> Result<()> {
             track.artist = artist.into();
             track.playing = playing;
             track.cover = Some(cover.clone());
+            if name == "sonando"
+                && let Some(live) = &live
+            {
+                track = live.clone();
+            }
             let mut music = Music::with_track(track, [4, 3, 3, 2]);
             let mut cx = Cx {
                 shared: &mut shared,

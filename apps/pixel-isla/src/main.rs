@@ -22,6 +22,7 @@ mod gfx;
 mod guard;
 mod island;
 mod media;
+mod media_site;
 mod recovery;
 mod services;
 mod snow;

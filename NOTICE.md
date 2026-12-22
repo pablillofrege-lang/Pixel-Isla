@@ -49,6 +49,7 @@ Según las opciones activadas, el programa se conecta a:
 - **Límites de IA**: Anthropic, OpenAI (Codex), Google (Antigravity), OpenCode y Z.ai. Usa la sesión o la clave que esas herramientas ya guardan en el PC, y solo la envía a su propio servicio.
 - **Tiempo**: Open-Meteo.
 - **Letras**: LRCLIB.
+- **Logo de la web que suena**: la propia web que se está reproduciendo en el navegador, y el servidor donde guarde su logo.
 - **Precios y divisas**: Yahoo Finance, CoinGecko y Frankfurter.
 - **Seguidores, actividad y chat**: GitHub, YouTube y Twitch.
 - **Extensiones del navegador de la isla**: Chrome Web Store.

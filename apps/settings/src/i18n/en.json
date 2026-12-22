@@ -126,6 +126,8 @@
   "islandIdleNextEvent": "Next event",
   "islandTitleInPill": "Write the song title in the pill",
   "islandTitleInPillHint": "Adds the title next to the cover and, if it fits, the artist. The pill lengthens as needed.",
+  "islandSiteLogo": "Show the logo of the website that is playing",
+  "islandSiteLogoHint": "When something plays in the browser (Netflix, YouTube…), the island shows the logo and colour of that website. To know which one it is, it reads the address bar and asks the website itself for its logo. It does not save what you are watching.",
   "islandHudReplaceVolume": "Remove the Windows volume notice",
   "islandHudReplaceVolumeHint": "So two notices don't appear at once when changing volume or brightness: only the island's remains.",
   "islandHudBrightness": "Brightness",

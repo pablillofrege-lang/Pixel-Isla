@@ -110,7 +110,7 @@ use windows::{
 use crate::{
     gfx::Gfx,
     island::{Island, Placement},
-    media, recovery, strings,
+    media, media_site, recovery, strings,
     usage::{self, ActiveProviders, Provider, Refresh, State as UsageState},
 };
 
@@ -460,6 +460,12 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// Neither the address bar is read nor the site asked when nothing would show it.
+fn wants_site_logo(config: &Config) -> bool {
+    config.island.music.site_logo
+        && (config.island.music.enabled || (config.bar.enabled && config.bar.show_music))
+}
+
 fn load_or_seed_config() -> Config {
     let path = pixel_config::default_path();
     match pixel_config::load(&path) {
@@ -669,6 +675,7 @@ enum PendingMenuTarget {
 impl BarApp {
     fn new(gfx: Gfx, host_hwnd: HWND, config: Config, island: Option<Island>) -> Result<Self> {
         let roster = Roster::new(config.pinned.clone(), Vec::new());
+        media_site::set_enabled(wants_site_logo(&config));
         let media_watch = media::Watch::start_with_cover(host_hwnd, MSG_MEDIA);
         let network_watch = NetworkWatch::new(host_hwnd.0 as isize, MSG_STATUS);
         let mut audio_watch = AudioWatch::new(host_hwnd.0 as isize, MSG_STATUS);
@@ -2308,7 +2315,15 @@ impl BarApp {
             || merged.bar.enabled != self.config.bar.enabled;
         let (weather_on, weather_place) = weather::inputs(&merged);
         let weather_changed = self.weather.configure(weather_on, &weather_place);
+        let site_logo = wants_site_logo(&merged);
+        let site_logo_changed = site_logo != wants_site_logo(&self.config);
         self.config = merged;
+        if site_logo_changed {
+            media_site::set_enabled(site_logo);
+            if let Some(watch) = &self.media_watch {
+                watch.refresh();
+            }
+        }
         (self.time_text, self.date_text) = current_clock(self.config.bar.position);
         self.services.apply(&self.config);
         self.services.apply_snow(&self.gfx, &self.config.island);
