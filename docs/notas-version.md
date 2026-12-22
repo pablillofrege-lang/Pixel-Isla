@@ -1,3 +1,11 @@
+**Novedad de la 0.1.1**
+
+Cuando suena algo en el navegador (Netflix, YouTube, Twitch…), la isla muestra el logo de esa web y, si no hay carátula, también su color de fondo. Para saber qué web es, lee la barra de direcciones y pide el logo a la propia web. Se apaga en Ajustes: «Mostrar el logo de la web que suena». Probado en Chrome; en Edge, Firefox y Brave, todavía no.
+
+Si ya tenías Pixel Isla, abre el instalador nuevo encima: conserva tus ajustes.
+
+**Instalación**
+
 Para Windows 11 de 64 bits.
 
 1. Descarga **Pixel-Isla-instalador.exe** y ábrelo.
