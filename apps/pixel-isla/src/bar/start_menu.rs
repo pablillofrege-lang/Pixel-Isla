@@ -2477,7 +2477,12 @@ mod tests {
             StartEntry::new("Bloc de notas".into(), "notepad.exe".into(), EntryKind::App),
             StartEntry::new("Google Chrome".into(), "chrome.exe".into(), EntryKind::App),
         ];
-        let settings = builtin_settings_catalog();
+        // Fixed name: the built-in catalog follows the Windows language.
+        let settings = vec![StartEntry::new(
+            "Configuración".into(),
+            "ms-settings:".into(),
+            EntryKind::Setting,
+        )];
         let files = vec![
             StartEntry::new(
                 "block.rs".into(),
