@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-config"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "pixel-config",
  "serde_json",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-isla"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-isla-ajustes"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "pixel-config",
  "pixel-core",
@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-shell"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "pixel-config",
  "pixel-core",
