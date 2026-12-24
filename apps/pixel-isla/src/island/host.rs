@@ -69,7 +69,7 @@ use windows::{
                 SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
                 SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA,
                 WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-                WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
                 WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONDOWN,
                 WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
                 WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -357,16 +357,7 @@ fn drain() {
         let Some(event) = PENDING.with(|pending| pending.borrow_mut().pop_front()) else {
             return;
         };
-        let window = with_host(|host| {
-            host.event(event);
-            host.window.0
-        });
-        if event.msg == WM_INPUT
-            && let Some(hwnd) = window
-        {
-            // SAFETY: The cleanup that `window_proc` left for after reading it.
-            unsafe { DefWindowProcW(hwnd, event.msg, WPARAM(event.w), LPARAM(event.l)) };
-        }
+        with_host(|host| host.event(event));
     }
 }
 
@@ -434,13 +425,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         MSG_COVER => {
             cover_handled();
             dispatch(event);
-        }
-        // Windows frees the key press in DefWindowProc, so not before reading it.
-        WM_INPUT => {
-            if dispatch(event) {
-                // SAFETY: Forwarded exactly as delivered by Win32.
-                return unsafe { DefWindowProcW(hwnd, msg, w, l) };
-            }
         }
         WM_TIMER
         | WM_HOTKEY
@@ -3656,6 +3640,7 @@ mod tests {
 
     #[test]
     fn messages_that_find_the_island_busy_wait_their_turn() {
+        use super::super::ids::MSG_LOCKS;
         let event = |msg, w| Event { msg, w, l: 0 };
         let mut pending = VecDeque::new();
         for (msg, w) in [
@@ -3666,8 +3651,8 @@ mod tests {
             (MSG_SPECTRUM, 7),
             (MSG_SPECTRUM, 0),
             // The same key twice is two presses; a timer fires again by itself.
-            (WM_INPUT, 1),
-            (WM_INPUT, 1),
+            (MSG_LOCKS, 1),
+            (MSG_LOCKS, 1),
             (WM_TIMER, TIMER_HOVER),
         ] {
             defer(&mut pending, event(msg, w));
@@ -3679,8 +3664,8 @@ mod tests {
                 (WM_MOUSELEAVE, 0),
                 (WM_MOUSEMOVE, 3),
                 (MSG_SPECTRUM, 0),
-                (WM_INPUT, 1),
-                (WM_INPUT, 1),
+                (MSG_LOCKS, 1),
+                (MSG_LOCKS, 1),
             ]
         );
         for w in 0..500 {

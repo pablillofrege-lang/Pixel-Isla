@@ -208,7 +208,7 @@ pub trait Module {
     fn start(&mut self, cx: &mut Cx) -> Result<()> {
         Ok(())
     }
-    /// Island messages (§10.5), WM_INPUT and WM_TIMER (the timer id is in `w`).
+    /// Island messages (§10.5) and WM_TIMER (the timer id is in `w`).
     fn message(&mut self, msg: u32, w: WPARAM, l: LPARAM, cx: &mut Cx) -> Result<()> {
         Ok(())
     }

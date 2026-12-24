@@ -5,21 +5,26 @@
 //! untitled `XamlExplorerHostIslandWindow` pill on Windows 11) and **only**
 //! during a short (~800 ms) window following a real volume change.
 //!
-//! Because it never alters window styles, positions, or registry keys, Windows
-//! naturally shows its own flyout again as soon as suppression is disabled or
-//! the process exits—even if terminated unexpectedly.
+//! Hiding a window after Windows shows it lets a few frames through, one flash
+//! per key repeat. So the OSD window, which explorer reuses, is kept *veiled*
+//! (fully transparent) beforehand. When it appears for anything other than the
+//! volume it is unveiled again after `REVEAL_DELAY_MS`.
+//!
+//! The veil outlives this process, so it is marked with a window property:
+//! dropping the last guard removes it, and the watchdog calls [`restore_native`]
+//! after any exit, even an unexpected one.
 
 use std::{
     sync::{
         OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, RECT},
+        Foundation::{COLORREF, CloseHandle, HANDLE, HWND, RECT},
         System::Threading::{
             OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
@@ -27,18 +32,35 @@ use windows::{
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+            },
             WindowsAndMessaging::{
-                EVENT_OBJECT_SHOW, EnumWindows, FindWindowExW, GetClassNameW, GetWindowRect,
-                GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW,
-                SW_HIDE, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+                EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, FindWindowExW, GWL_EXSTYLE, GetClassNameW,
+                GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+                GetWindowThreadProcessId, IsWindowVisible, KillTimer, LWA_ALPHA, OBJID_WINDOW,
+                RemovePropW, SW_HIDE, SetLayeredWindowAttributes, SetPropW, SetTimer,
+                SetWindowLongPtrW, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+                WS_EX_LAYERED,
             },
         },
     },
-    core::{BOOL, PWSTR, w},
+    core::{PCWSTR, PWSTR, w},
 };
 
 /// Suppression window after a real volume change (~800 ms).
 pub const SUPPRESS_WINDOW_MS: u64 = 800;
+
+/// How long a veiled OSD waits for a volume change before being shown. The volume
+/// notification arrives about 10 ms after the window does.
+const REVEAL_DELAY_MS: u32 = 120;
+
+/// Marks the windows this module made transparent, in any process.
+const VEIL_PROP: PCWSTR = w!("PixelIsla.OsdVeil");
+
+/// The veiled window waiting for its reveal timer, and that timer.
+static PENDING_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_TIMER: AtomicUsize = AtomicUsize::new(0);
 
 /// Reference count of active `FlyoutGuard` instances (prevents overlapping
 /// rebuilds from disabling suppression prematurely).
@@ -147,14 +169,17 @@ impl FlyoutGuard {
         let hook = unsafe {
             SetWinEventHook(
                 EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_HIDE,
                 None,
-                Some(on_window_show),
+                Some(on_window_event),
                 0,
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
+        for_each_osd(|hwnd| {
+            veil(hwnd);
+        });
         Self { hook }
     }
 
@@ -164,10 +189,25 @@ impl FlyoutGuard {
         if ACTIVE_GUARDS.load(Ordering::Acquire) == 0 {
             return;
         }
-        let deadline = now_ms().saturating_add(SUPPRESS_WINDOW_MS);
-        SUPPRESS_UNTIL_MS.store(deadline, Ordering::Release);
+        arm();
+        cancel_reveal();
         hide_visible_now();
     }
+}
+
+fn arm() {
+    let deadline = now_ms().saturating_add(SUPPRESS_WINDOW_MS);
+    SUPPRESS_UNTIL_MS.store(deadline, Ordering::Release);
+}
+
+/// A volume key is down right now. Covers the OSD that Windows shows
+/// when the volume is already at its limit.
+fn volume_key_pressed() -> bool {
+    [VK_VOLUME_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE]
+        .into_iter()
+        // SAFETY: Read-only query. The sign bit is "down now"; the low bit would
+        // remember an old press and swallow a later brightness notice.
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
 impl Drop for FlyoutGuard {
@@ -175,6 +215,8 @@ impl Drop for FlyoutGuard {
         let prev = ACTIVE_GUARDS.fetch_sub(1, Ordering::AcqRel);
         if prev <= 1 {
             SUPPRESS_UNTIL_MS.store(0, Ordering::Release);
+            cancel_reveal();
+            restore_native();
         }
         if !self.hook.is_invalid() {
             // SAFETY: Hook handle returned by `SetWinEventHook` on this thread.
@@ -185,9 +227,9 @@ impl Drop for FlyoutGuard {
     }
 }
 
-unsafe extern "system" fn on_window_show(
+unsafe extern "system" fn on_window_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
@@ -197,13 +239,152 @@ unsafe extern "system" fn on_window_show(
     if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
+    if ACTIVE_GUARDS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if !is_candidate_osd(hwnd) {
+        // Explorer reused a veiled window for something else: never hide that.
+        if event == EVENT_OBJECT_SHOW {
+            unveil(hwnd);
+        }
+        return;
+    }
+    if event == EVENT_OBJECT_HIDE {
+        // Ready for next time, also after having been revealed.
+        veil(hwnd);
+        return;
+    }
+    if event != EVENT_OBJECT_SHOW {
+        return;
+    }
+    if !suppression_armed() && volume_key_pressed() {
+        arm();
+    }
     if suppression_armed() {
-        maybe_hide(hwnd);
-    } else if ACTIVE_GUARDS.load(Ordering::Acquire) > 0 && is_candidate_osd(hwnd) {
+        conceal(hwnd);
+    } else {
         // An explorer OSD appeared outside a volume change (e.g. brightness key):
-        // leave the native OSD visible if brightness HUD isn't replacing it,
+        // let the native OSD be seen unless a volume change follows at once,
         // and wake any off-thread DDC/CI brightness watcher.
+        if is_veiled(hwnd) {
+            schedule_reveal(hwnd);
+        }
         crate::brightness::request_refresh();
+    }
+}
+
+fn schedule_reveal(hwnd: HWND) {
+    cancel_reveal();
+    PENDING_HWND.store(hwnd.0 as isize, Ordering::Release);
+    // SAFETY: Thread timer on the UI thread that pumps the WinEvent hook.
+    let timer = unsafe { SetTimer(None, 0, REVEAL_DELAY_MS, Some(on_reveal)) };
+    PENDING_TIMER.store(timer, Ordering::Release);
+    if timer == 0 {
+        // Better a late OSD than a missing one.
+        PENDING_HWND.store(0, Ordering::Release);
+        unveil(hwnd);
+    }
+}
+
+/// Stops the reveal timer and returns the window that was waiting, if any.
+fn cancel_reveal() -> Option<HWND> {
+    let timer = PENDING_TIMER.swap(0, Ordering::AcqRel);
+    if timer != 0 {
+        // SAFETY: Timer created by `schedule_reveal` on this same thread.
+        unsafe {
+            let _ = KillTimer(None, timer);
+        }
+    }
+    let hwnd = PENDING_HWND.swap(0, Ordering::AcqRel);
+    (hwnd != 0).then_some(HWND(hwnd as *mut _))
+}
+
+unsafe extern "system" fn on_reveal(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+    if let Some(hwnd) = cancel_reveal()
+        && !suppression_armed()
+    {
+        // SAFETY: Read-only query; a destroyed window is simply not visible.
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            unveil(hwnd);
+        }
+    }
+}
+
+fn is_veiled(hwnd: HWND) -> bool {
+    // SAFETY: Read-only query of a window property.
+    unsafe { !GetPropW(hwnd, VEIL_PROP).is_invalid() }
+}
+
+/// Makes `hwnd` fully transparent and click-through. Returns `false` if it could
+/// not, including windows that already manage their own transparency.
+fn veil(hwnd: HWND) -> bool {
+    let ours = is_veiled(hwnd);
+    // SAFETY: Scalar-only style and property changes on a top-level window; each
+    // call fails harmlessly if the window is gone or access is denied.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let layered = WS_EX_LAYERED.0 as isize;
+        if style & layered != 0 {
+            return ours;
+        }
+        if style == 0 {
+            return false;
+        }
+        // Mark first: a crash in between must leave something to undo.
+        if SetPropW(hwnd, VEIL_PROP, Some(HANDLE(std::ptr::dangling_mut()))).is_err() {
+            return false;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | layered);
+        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_err() {
+            unveil(hwnd);
+            return false;
+        }
+    }
+    true
+}
+
+/// Undoes [`veil`]; does nothing to windows this module did not mark.
+fn unveil(hwnd: HWND) {
+    if !is_veiled(hwnd) {
+        return;
+    }
+    // SAFETY: Same scalar-only calls as `veil`, on a window it marked.
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+        let _ = RemovePropW(hwnd, VEIL_PROP);
+    }
+}
+
+/// Gives Windows its OSD back. Safe to repeat and to call from another process
+/// (the watchdog) after Pixel Isla has gone.
+pub fn restore_native() {
+    for_each_host_window(unveil);
+}
+
+fn for_each_osd(mut action: impl FnMut(HWND)) {
+    for_each_host_window(|hwnd| {
+        if is_candidate_osd(hwnd) {
+            action(hwnd);
+        }
+    });
+}
+
+/// Visits every top-level window of the OSD classes. `EnumWindows` does not list
+/// the Windows 11 one (explorer keeps it in a higher band); `FindWindowExW` does.
+fn for_each_host_window(mut action: impl FnMut(HWND)) {
+    for class in [w!("XamlExplorerHostIslandWindow"), w!("NativeHWNDHost")] {
+        let mut previous = None;
+        // Bounded: windows may be reordered or destroyed while iterating.
+        for _ in 0..64 {
+            // SAFETY: Read-only lookup; a stale `previous` only ends the search.
+            let Ok(hwnd) = (unsafe { FindWindowExW(None, previous, class, None) }) else {
+                break;
+            };
+            action(hwnd);
+            previous = Some(hwnd);
+        }
     }
 }
 
@@ -213,20 +394,12 @@ pub fn hide_visible_now() {
     if !suppression_armed() {
         return;
     }
-    // SAFETY: Standard read-only `EnumWindows` with a stateless callback.
-    unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(0));
-    }
-}
-
-unsafe extern "system" fn enum_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-    if suppression_armed() {
-        // SAFETY: Checking visibility of a live top-level HWND during enumeration.
+    for_each_osd(|hwnd| {
+        // SAFETY: Read-only visibility query during enumeration.
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
-            maybe_hide(hwnd);
+            conceal(hwnd);
         }
-    }
-    BOOL(1)
+    });
 }
 
 fn is_candidate_osd(hwnd: HWND) -> bool {
@@ -270,13 +443,12 @@ fn is_candidate_osd(hwnd: HWND) -> bool {
     is_native_volume_flyout(&class_name, info)
 }
 
-fn maybe_hide(hwnd: HWND) {
-    if is_candidate_osd(hwnd) {
-        // SAFETY: `ShowWindowAsync` never blocks the calling thread and does
-        // not alter window position/styles, so Windows restores it naturally.
-        unsafe {
-            let _ = ShowWindowAsync(hwnd, SW_HIDE);
-        }
+/// Veils and hides an OSD already on screen.
+fn conceal(hwnd: HWND) {
+    veil(hwnd);
+    // SAFETY: `ShowWindowAsync` never blocks the calling thread.
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
     }
 }
 
@@ -389,5 +561,56 @@ mod tests {
         drop(g2);
         assert_eq!(ACTIVE_GUARDS.load(Ordering::Acquire), 0);
         assert_eq!(SUPPRESS_UNTIL_MS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn veil_makes_a_window_transparent_and_unveil_leaves_it_as_it_was() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetLayeredWindowAttributes,
+            LAYERED_WINDOW_ATTRIBUTES_FLAGS, WINDOW_EX_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_POPUP,
+        };
+        let create = |ex: WINDOW_EX_STYLE| unsafe {
+            CreateWindowExW(
+                ex,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test window")
+        };
+        let style = |hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        // Never shown: nothing appears on the desktop.
+        let hwnd = create(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+        let before = style(hwnd);
+        assert!(veil(hwnd) && veil(hwnd) && is_veiled(hwnd));
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+        unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+            .expect("layered");
+        assert_eq!((alpha, flags), (0, LWA_ALPHA));
+        unveil(hwnd);
+        assert!(!is_veiled(hwnd));
+        assert_eq!(style(hwnd), before);
+
+        // A window with its own transparency is left alone.
+        let own = create(WS_EX_TOOLWINDOW | WS_EX_LAYERED);
+        let before = style(own);
+        assert!(!veil(own));
+        unveil(own);
+        assert_eq!(style(own), before);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(own);
+        }
     }
 }

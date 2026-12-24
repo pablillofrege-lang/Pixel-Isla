@@ -632,6 +632,10 @@ struct BarApp {
     /// Prevents a click on the same widget that closed its card via the mouse hook
     /// from immediately reopening it on WM_LBUTTONUP.
     just_closed_card: Option<(WidgetCardKind, Instant)>,
+    /// When the own Start was last asked to close by a click outside or the focus.
+    start_closed_at: Option<Instant>,
+    /// The press on the bar in progress found the own Start open.
+    start_open_at_press: bool,
     /// Card kind that was open (or just closed by the mouse hook) when the left button
     /// went down, so holding the button >250 ms before release never reopens it.
     card_suppressed_kind: Option<WidgetCardKind>,
@@ -811,6 +815,8 @@ impl BarApp {
             widget_card,
             widget_card_surface: None,
             just_closed_card: None,
+            start_closed_at: None,
+            start_open_at_press: false,
             card_suppressed_kind: None,
             cached_webs: Vec::new(),
             cached_limits: BarLimitsData::default(),
@@ -2456,6 +2462,14 @@ impl BarApp {
             .filter(|(_, at)| at.elapsed() < Duration::from_millis(250))
             .map(|(k, _)| k);
         self.card_suppressed_kind = open_card.or(recent_closed);
+        // Same for the own Start: the mouse hook closes it on this very press, so
+        // the click on its button must not open it again.
+        self.start_open_at_press = press_found_start_open(
+            self.start_popup
+                .as_ref()
+                .is_some_and(OwnStartPopup::is_open),
+            self.start_closed_at.take().map(|at| at.elapsed()),
+        );
         let Some(surface) = self.surfaces.get_mut(surface_idx) else {
             return;
         };
@@ -3576,8 +3590,16 @@ impl BarApp {
         }
         match hit {
             Some(BarHit::Start) => {
+                let was_open = std::mem::take(&mut self.start_open_at_press);
                 if !self.config.bar.own_start {
                     launcher::open_start_menu();
+                } else if was_open
+                    && self
+                        .start_popup
+                        .as_ref()
+                        .is_some_and(|start| start.phase().closed_by_this_press())
+                {
+                    // The press already closed it: nothing left to do.
                 } else if !self.toggle_own_start(surface_idx) {
                     pixel_shell::log::line(
                         "Inicio propio: el botón no pudo abrirlo; abriendo el Inicio de Windows como respaldo",
@@ -3674,9 +3696,16 @@ impl BarApp {
     }
 
     /// The Windows key alone. `Err` says why nothing happened.
-    fn toggle_own_start_from_key(&mut self) -> Result<(), &'static str> {
+    fn toggle_own_start_from_key(&mut self, was_open: bool) -> Result<(), &'static str> {
         let before = self.start_popup.as_ref().map(OwnStartPopup::phase);
+        let already_closing =
+            was_open && before.is_some_and(start_menu::StartPhase::closed_by_this_press);
         let result = match self.active_surface_index() {
+            // It closed by itself while the key was down: this press only closes.
+            _ if already_closing => {
+                key_hook::clear_front_before_win();
+                Ok(())
+            }
             None => Err("no hay ninguna barra en pantalla"),
             Some(idx) if self.toggle_own_start(idx) => Ok(()),
             Some(_) if self.start_popup.is_none() => Err("la ventana del Inicio no existe"),
@@ -3688,7 +3717,7 @@ impl BarApp {
                 .and_then(|idx| self.surfaces.get(idx))
                 .map(|s| s.monitor.screen);
             pixel_shell::log::line(&format!(
-                "tecla Win: alternar Inicio propio; fase antes {before:?}, después {:?}; resultado {result:?}; barra {chosen:?} de {} en pantalla {:?}",
+                "tecla Win: alternar Inicio propio; abierto al bajar {was_open}; fase antes {before:?}, después {:?}; resultado {result:?}; barra {chosen:?} de {} en pantalla {:?}",
                 self.start_popup.as_ref().map(OwnStartPopup::phase),
                 self.surfaces.len(),
                 screen.map(|r| (r.left, r.top, r.right, r.bottom)),
@@ -5737,6 +5766,9 @@ unsafe extern "system" fn host_wndproc(
                     && let Some(app) = guard.as_mut()
                     && let Some(start) = &mut app.start_popup
                 {
+                    if start.is_open() {
+                        app.start_closed_at = Some(Instant::now());
+                    }
                     start.begin_close();
                     app.ensure_anim_timer();
                 }
@@ -5872,7 +5904,7 @@ unsafe extern "system" fn host_wndproc(
             LRESULT(0)
         }
         key_hook::MSG_HOOK_TOGGLE_START => {
-            handle_toggle_start_from_key(hwnd, false);
+            handle_toggle_start_from_key(hwnd, Some(wparam.0 != 0));
             LRESULT(0)
         }
         MSG_MEDIA => {
@@ -5961,7 +5993,7 @@ unsafe extern "system" fn host_wndproc(
                 return LRESULT(0);
             }
             if timer == TIMER_START_RETRY {
-                handle_toggle_start_from_key(hwnd, true);
+                handle_toggle_start_from_key(hwnd, None);
                 return LRESULT(0);
             }
             diag::timer(timer);
@@ -6097,17 +6129,29 @@ unsafe extern "system" fn host_wndproc(
     }
 }
 
-fn handle_toggle_start_from_key(hwnd: HWND, from_timer: bool) {
+/// Whether a press on the bar found the own Start open: it still is, or this
+/// same press has just closed it (the mouse hook runs before the bar hears it).
+fn press_found_start_open(open: bool, closed_ago: Option<Duration>) -> bool {
+    open || closed_ago.is_some_and(|ago| ago < Duration::from_millis(250))
+}
+
+/// `was_open`: whether the own Start was open when the key went down; `None`
+/// when it is the retry timer, which goes on with the last press.
+fn handle_toggle_start_from_key(hwnd: HWND, was_open: Option<bool>) {
     thread_local! {
+        static START_WAS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static START_RETRY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    if !from_timer {
+    let from_timer = was_open.is_none();
+    if let Some(open) = was_open {
         START_RETRY_COUNT.with(|c| c.set(0));
+        START_WAS_OPEN.with(|c| c.set(open));
     }
+    let was_open = START_WAS_OPEN.with(std::cell::Cell::get);
     let outcome = STATE.with(|slot| {
         let mut guard = slot.try_borrow_mut().ok()?;
         let app = guard.as_mut()?;
-        Some(app.toggle_own_start_from_key())
+        Some(app.toggle_own_start_from_key(was_open))
     });
     match outcome {
         Some(Ok(())) => {
@@ -6350,6 +6394,16 @@ mod tests {
         right: 2100,
         bottom: 1130,
     };
+
+    #[test]
+    fn the_press_that_closes_the_start_is_not_a_request_to_open_it() {
+        let ms = std::time::Duration::from_millis;
+        assert!(super::press_found_start_open(true, None));
+        assert!(super::press_found_start_open(false, Some(ms(10))));
+        // Closed a while ago, or never open: the click opens it.
+        assert!(!super::press_found_start_open(false, Some(ms(250))));
+        assert!(!super::press_found_start_open(false, None));
+    }
 
     #[test]
     fn a_revealed_bar_never_loses_its_countdown() {

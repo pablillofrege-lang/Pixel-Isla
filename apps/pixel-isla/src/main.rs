@@ -76,6 +76,7 @@ fn main() -> Result<()> {
             bar::request_quit();
             island::standalone::request_quit();
             taskbar::give_back();
+            pixel_shell::flyout::restore_native();
             Ok(())
         }
         ["--permitir-fps"] => pixel_shell::present_trace::request_permission()
@@ -132,6 +133,8 @@ fn run_app(recovered: bool) -> Result<()> {
     ));
     // Keep the watchdog channels alive through startup errors and final cleanup.
     let _guard_channels = guard::spawn()?;
+    // A previous run killed together with its guard may have left it transparent.
+    pixel_shell::flyout::restore_native();
     let result = initialize_app();
     if let Err(error) = &result {
         recovery::graphics_error(error);

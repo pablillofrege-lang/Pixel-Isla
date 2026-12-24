@@ -8,12 +8,12 @@ use pixel_core::island::{
 use pixel_shell::lock_keys;
 use windows::Win32::{
     Foundation::{LPARAM, WPARAM},
-    UI::WindowsAndMessaging::{WM_INPUT, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK},
+    UI::WindowsAndMessaging::{WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK},
 };
 
 use crate::{
     island::{
-        ids::KEY_LOCK,
+        ids::{KEY_LOCK, MSG_LOCKS},
         module::{Badge, Cx, Effect, Icon, Indicator, Module, Toast, ToastSize},
     },
     strings::{self, Strings},
@@ -25,14 +25,14 @@ const TOAST_MS: u32 = 1600;
 /// three keys are read; nothing else typed is looked at or kept.
 pub struct Locks {
     tracker: Option<LockTracker>,
-    watching: bool,
+    watcher: Option<lock_keys::Watcher>,
 }
 
 impl Locks {
     pub fn new() -> Self {
         Self {
             tracker: None,
-            watching: false,
+            watcher: None,
         }
     }
 }
@@ -75,27 +75,32 @@ fn is_unlock(msg: u32, w: usize) -> bool {
 
 impl Module for Locks {
     fn start(&mut self, cx: &mut Cx) -> Result<()> {
-        if !lock_keys::watch(cx.shared.hwnd.0 as isize) {
+        self.watcher = None;
+        self.watcher = lock_keys::watch(cx.shared.hwnd.0 as isize, MSG_LOCKS);
+        if self.watcher.is_none() {
             return Err(anyhow!(
                 "No se pudo leer el teclado para las teclas de bloqueo"
             ));
         }
-        self.watching = true;
         self.tracker = Some(LockTracker::new(lock_keys::states()));
         Ok(())
     }
 
     fn message(&mut self, msg: u32, w: WPARAM, l: LPARAM, cx: &mut Cx) -> Result<()> {
         if is_unlock(msg, w.0) {
+            // Windows may drop a hook silently while the PC sleeps: a fresh one.
+            self.watcher = None;
+            self.watcher = lock_keys::watch(cx.shared.hwnd.0 as isize, MSG_LOCKS);
             if let Some(tracker) = self.tracker.as_mut() {
                 tracker.resync(lock_keys::states());
             }
             return Ok(());
         }
-        if msg != WM_INPUT {
+        if msg != MSG_LOCKS {
             return Ok(());
         }
-        let (Some(tracker), Some(event)) = (self.tracker.as_mut(), lock_keys::read(l.0)) else {
+        let (Some(tracker), Some(event)) = (self.tracker.as_mut(), lock_keys::read(w.0, l.0))
+        else {
             return Ok(());
         };
         if let Some((key, on)) = tracker.on_key(event.vkey, event.released) {
@@ -103,14 +108,6 @@ impl Module for Locks {
                 .push(Effect::Toast(toast_for(key, on, strings::text())));
         }
         Ok(())
-    }
-}
-
-impl Drop for Locks {
-    fn drop(&mut self) {
-        if self.watching {
-            lock_keys::unwatch();
-        }
     }
 }
 
@@ -152,7 +149,7 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOCK;
         assert!(is_unlock(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize));
         assert!(!is_unlock(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize));
-        assert!(!is_unlock(WM_INPUT, WTS_SESSION_UNLOCK as usize));
+        assert!(!is_unlock(MSG_LOCKS, WTS_SESSION_UNLOCK as usize));
     }
 
     #[test]

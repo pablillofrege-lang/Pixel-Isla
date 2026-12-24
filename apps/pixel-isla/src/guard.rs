@@ -227,8 +227,7 @@ fn watch(pid: u32, process: HANDLE, recovery: HANDLE) -> Result<bool> {
             pixel_shell::log::line(
                 "la interfaz dejó de responder; se restaura la barra de Windows",
             );
-            taskbar::give_back_on_exit();
-            pixel_shell::taskband::restore_after_exit();
+            restore_desktop();
         }
     }
 }
@@ -290,6 +289,8 @@ fn ui_responds(pid: u32) -> bool {
 fn restore_desktop() {
     // If Pixel Isla exited cleanly, repeating its restoration is harmless.
     taskbar::give_back_on_exit();
+    // Windows' own volume notice, kept transparent while Pixel Isla runs.
+    pixel_shell::flyout::restore_native();
     // And the taskbar's overlay calls, if Pixel Isla still held them.
     pixel_shell::taskband::restore_after_exit();
 }

@@ -138,6 +138,13 @@ impl StartPhase {
         !matches!(self, Self::Closed)
     }
 
+    /// For a press of the Windows key that found the Start open when it went
+    /// down: whether it has closed meanwhile, so there is nothing left to do.
+    #[must_use]
+    pub const fn closed_by_this_press(self) -> bool {
+        !self.is_open()
+    }
+
     /// A request to open. `animated` is the liquid opening.
     pub const fn open(&mut self, animated: bool) -> StartStep {
         let step = match *self {
@@ -1615,12 +1622,14 @@ impl OwnStartPopup {
         }
         // Pressed again while it was shrinking: it grows back from where it is.
         let step = self.phase.open(liquid);
+        super::key_hook::note_start_open(true);
         self.anim_progress = start_open_progress(step, self.anim_progress, liquid);
 
         if let Err(error) = self.repaint(gfx) {
             // Nothing was shown: it must not count as open for the next press.
             self.phase = StartPhase::Closed;
             self.anim_progress = 0.0;
+            super::key_hook::note_start_open(false);
             pixel_shell::log::line(&format!("Inicio propio: no se pudo dibujar: {error:#}"));
             return Err(error);
         }
@@ -1670,6 +1679,7 @@ impl OwnStartPopup {
         self.keep_unfinished();
         let before = self.phase;
         let step = self.phase.close(self.liquid);
+        super::key_hook::note_start_open(self.phase.is_open());
         if super::diag::enabled() {
             pixel_shell::log::line(&format!(
                 "Inicio propio: cierre pedido en fase {before:?} -> {step:?}, fase {:?}",
@@ -1729,6 +1739,7 @@ impl OwnStartPopup {
         }
         self.keep_unfinished();
         self.phase = StartPhase::Closed;
+        super::key_hook::note_start_open(false);
         self.hide_window();
     }
 
@@ -2366,6 +2377,19 @@ mod tests {
             p.animation_finished();
             assert_eq!(p.is_open(), presses % 2 == 1, "{presses} presses");
         }
+    }
+
+    #[test]
+    fn a_start_that_closed_while_the_key_was_down_does_not_open_again() {
+        // Win goes down with the Start open, and it loses the focus and closes.
+        let mut p = StartPhase::Open;
+        assert_eq!(p.close(true), StartStep::Shrink);
+        assert!(p.closed_by_this_press(), "still shrinking when Win goes up");
+        p.animation_finished();
+        assert!(p.closed_by_this_press(), "gone when Win goes up");
+        // The focus stayed (or the grace period ignored it): the key closes it.
+        assert!(!StartPhase::Open.closed_by_this_press());
+        assert!(!StartPhase::Opening.closed_by_this_press());
     }
 
     #[test]

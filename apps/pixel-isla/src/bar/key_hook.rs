@@ -45,6 +45,7 @@ use windows::Win32::{
 };
 
 pub const MSG_HOOK_WIN_NUMBER: u32 = WM_APP + 44;
+/// The Windows key alone; `wparam` is 1 when the own Start was open at Win-down.
 pub const MSG_HOOK_TOGGLE_START: u32 = WM_APP + 45;
 /// The own Alt+Tab asks the interface thread for something; `wparam` is [`alt_tab_code`].
 pub const MSG_HOOK_ALT_TAB: u32 = WM_APP + 32;
@@ -332,6 +333,18 @@ static SIMULATED_KEYS: AtomicBool = AtomicBool::new(false);
 /// longer in front: this is how the Start knows where to give the focus back.
 static WIN_DOWN_FRONT: AtomicIsize = AtomicIsize::new(0);
 static WIN_DOWN_AT: AtomicU64 = AtomicU64::new(0);
+/// Whether the own Start is open right now, kept up to date by the Start itself.
+static START_OPEN: AtomicBool = AtomicBool::new(false);
+/// Whether it was open when the Windows key of this press went down. If the
+/// Start closes by itself before the key goes up (it lost the focus), a plain
+/// toggle would open it again.
+static START_OPEN_AT_WIN_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// The own Start says whether it is open (shown and not on its way out).
+pub fn note_start_open(open: bool) {
+    START_OPEN.store(open, Ordering::Release);
+}
+
 /// A window remembered at Win-down older than this is not used.
 const WIN_DOWN_FRONT_MAX_AGE_MS: u64 = 1500;
 
@@ -867,6 +880,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             if is_down && !injected && !win_physically_down && is_win_key(info.vkCode) {
                 WIN_DOWN_FRONT.store(pixel_shell::tracker::foreground_window(), Ordering::Release);
                 WIN_DOWN_AT.store(now_ms(), Ordering::Release);
+                START_OPEN_AT_WIN_DOWN.store(START_OPEN.load(Ordering::Acquire), Ordering::Release);
             } else if should_clear_win_down_front(
                 is_down,
                 injected,
@@ -917,7 +931,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                             let _ = PostMessageW(
                                 Some(HWND(host as *mut _)),
                                 MSG_HOOK_TOGGLE_START,
-                                WPARAM(0),
+                                WPARAM(usize::from(START_OPEN_AT_WIN_DOWN.load(Ordering::Acquire))),
                                 LPARAM(0),
                             );
                         }

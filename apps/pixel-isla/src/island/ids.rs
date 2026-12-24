@@ -40,7 +40,9 @@ pub const MSG_EXPORT: u32 = WM_APP + 92;
 pub const MSG_PHONE: u32 = WM_APP + 93;
 pub const MSG_CALENDAR: u32 = WM_APP + 94;
 pub const MSG_TODO_SAVE_FAILED: u32 = WM_APP + 95;
-pub const MSG_LAST: u32 = MSG_TODO_SAVE_FAILED;
+/// A lock key went down or up (`pixel_shell::lock_keys::read`).
+pub const MSG_LOCKS: u32 = WM_APP + 96;
+pub const MSG_LAST: u32 = MSG_LOCKS;
 
 pub const TIMER_HOVER: usize = 1;
 pub const TIMER_LEAVE: usize = 2;
@@ -185,6 +187,7 @@ mod tests {
             MSG_PHONE,
             MSG_CALENDAR,
             MSG_TODO_SAVE_FAILED,
+            MSG_LOCKS,
         ];
         assert!(all.iter().all(|id| (WM_APP + 60..=MSG_LAST).contains(id)));
         assert_eq!(
