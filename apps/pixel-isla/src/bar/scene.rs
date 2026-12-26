@@ -9,7 +9,7 @@ use anyhow::Result;
 use pixel_config::{BarBackground, BarPosition, BarStyle};
 use pixel_core::bar::{
     BASE_LIMIT_RING, BASE_PRESSED_BOX_R, BASE_TRAY_ICON, BASE_TRAY_ICON_PITCH, BarLayout,
-    LimitsDetail, PillBulge, turn_rect,
+    LimitsDetail, PillBulge,
 };
 use pixel_core::task_progress::TaskProgress;
 use pixel_shell::{
@@ -18,22 +18,30 @@ use pixel_shell::{
     tray::TrayIcon,
 };
 use windows::{
+    Graphics::{IGeometrySource2D, IGeometrySource2D_Impl},
     UI::{
         Color,
         Composition::{
-            CompositionBitmapInterpolationMode, CompositionBrush, CompositionDrawingSurface,
-            CompositionEllipseGeometry, CompositionRoundedRectangleGeometry, CompositionStretch,
+            CompositionBitmapInterpolationMode, CompositionBorderMode, CompositionBrush,
+            CompositionDrawingSurface, CompositionGeometricClip, CompositionPath,
+            CompositionPathGeometry, CompositionRoundedRectangleGeometry, CompositionStretch,
             CompositionSurfaceBrush, ContainerVisual, SpriteVisual,
         },
     },
-    Win32::Graphics::Direct2D::{
-        Common::{
-            D2D_RECT_F, D2D_SIZE_F, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-            D2D1_FIGURE_END_CLOSED,
+    Win32::{
+        Graphics::Direct2D::{
+            Common::{
+                D2D_RECT_F, D2D_SIZE_F, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+                D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE,
+            D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1DeviceContext, ID2D1Factory,
+            ID2D1Geometry, ID2D1PathGeometry,
         },
-        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE,
-        D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-        ID2D1DeviceContext,
+        System::WinRT::Graphics::Direct2D::{
+            IGeometrySource2DInterop, IGeometrySource2DInterop_Impl,
+        },
     },
     core::Interface,
 };
@@ -135,13 +143,23 @@ struct CachedIconBrush {
     brush: CompositionSurfaceBrush,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BulgeClipKey {
+    pill: (u32, u32, u32, u32),
+    bulge: (u32, u32, u32),
+    style: BarStyle,
+    position: BarPosition,
+}
+
 struct CachedBackdrop {
     visual: SpriteVisual,
     clip_geo: CompositionRoundedRectangleGeometry,
+    rect_clip: CompositionGeometricClip,
+    path_geo: CompositionPathGeometry,
+    path_clip: CompositionGeometricClip,
+    using_path_clip: bool,
+    last_path_key: Option<BulgeClipKey>,
     attached: bool,
-    bulge_visual: SpriteVisual,
-    bulge_geo: CompositionEllipseGeometry,
-    bulge_attached: bool,
 }
 
 struct CachedCover {
@@ -351,7 +369,9 @@ impl BarScene {
             BarStyle::Notch => (layout.metrics.radius * dpi_scale).min(thickness * 0.5),
         };
 
-        // 1. Cached live glass backdrop behind the pill (including smooth bulge backdrop).
+        // 1. Cached live glass backdrop behind the pill. When bulged, uses a single
+        //    CompositionPathGeometry built from the exact same Direct2D path as
+        //    `paint_bulged_pill` so the glass never pokes out above the pill curve.
         let want_backdrop = use_host_backdrop && state.background == BarBackground::Glass;
         if want_backdrop {
             // A notch keeps its rounded corners beyond the screen edge, so the clip
@@ -374,110 +394,99 @@ impl BarScene {
                 let brush: CompositionBrush = gfx.compositor.CreateHostBackdropBrush()?.cast()?;
                 let visual = gfx.compositor.CreateSpriteVisual()?;
                 visual.SetBrush(&brush)?;
+                let _ = visual.SetBorderMode(CompositionBorderMode::Soft);
                 let clip_geo = gfx.compositor.CreateRoundedRectangleGeometry()?;
-                let clip = gfx.compositor.CreateGeometricClipWithGeometry(&clip_geo)?;
-                visual.SetClip(&clip)?;
-
-                let bulge_visual = gfx.compositor.CreateSpriteVisual()?;
-                bulge_visual.SetBrush(&brush)?;
-                let bulge_geo = gfx.compositor.CreateEllipseGeometry()?;
-                let bulge_clip = gfx.compositor.CreateGeometricClipWithGeometry(&bulge_geo)?;
-                bulge_visual.SetClip(&bulge_clip)?;
+                let rect_clip = gfx.compositor.CreateGeometricClipWithGeometry(&clip_geo)?;
+                visual.SetClip(&rect_clip)?;
+                let path_geo = gfx.compositor.CreatePathGeometry()?;
+                let path_clip = gfx.compositor.CreateGeometricClipWithGeometry(&path_geo)?;
 
                 self.backdrop = Some(CachedBackdrop {
                     visual,
                     clip_geo,
+                    rect_clip,
+                    path_geo,
+                    path_clip,
+                    using_path_clip: false,
+                    last_path_key: None,
                     attached: false,
-                    bulge_visual,
-                    bulge_geo,
-                    bulge_attached: false,
                 });
             }
             if let Some(bd) = &mut self.backdrop {
-                bd.visual.SetOffset(Vector3::new(pill_x, pill_y, 0.0))?;
-                bd.visual.SetSize(Vector2::new(pill_w, pill_h))?;
-                bd.clip_geo.SetSize(Vector2::new(clip_w, clip_h))?;
-                bd.clip_geo.SetOffset(clip_offset)?;
-                bd.clip_geo
-                    .SetCornerRadius(Vector2::new(radius_px, radius_px))?;
+                if let Some(bulge) = layout.bulge
+                    && bulge.height > 0.25
+                {
+                    let flat = layout.horizontal();
+                    let fx = flat.pill.x * dpi_scale;
+                    let fy = flat.pill.y * dpi_scale;
+                    let fw = (flat.pill.width * dpi_scale).max(1.0);
+                    let fh = (flat.pill.height * dpi_scale).max(1.0);
+                    let fr = match state.style {
+                        BarStyle::Floating => fh * 0.5,
+                        BarStyle::Notch => (flat.metrics.radius * dpi_scale).min(fh * 0.5),
+                    };
+                    let across_px = (flat.window_height * dpi_scale).ceil();
+                    let q = |v: f32| (v * 10.0).round() as u32;
+                    let path_key = BulgeClipKey {
+                        pill: (q(fx), q(fy), q(fw), q(fh)),
+                        bulge: (
+                            q(bulge.center_x * dpi_scale),
+                            q(bulge.height * dpi_scale),
+                            q(bulge.half_width * dpi_scale),
+                        ),
+                        style: state.style,
+                        position,
+                    };
+                    if bd.last_path_key != Some(path_key)
+                        && let Ok(factory) = gfx.d2d_factory()
+                    {
+                        let geom = BulgedPillGeom {
+                            x: fx,
+                            y: fy,
+                            w: fw,
+                            h: fh,
+                            r: fr,
+                            bulge_cx: bulge.center_x * dpi_scale,
+                            bulge_h: bulge.height * dpi_scale,
+                            bulge_hw: bulge.half_width * dpi_scale,
+                            style: state.style,
+                            position,
+                            across_px,
+                        };
+                        let source: IGeometrySource2D = BulgedPillSource { factory, geom }.into();
+                        if let Ok(path) = CompositionPath::Create(&source) {
+                            let _ = bd.path_geo.SetPath(&path);
+                            bd.last_path_key = Some(path_key);
+                        }
+                    }
+                    bd.visual.SetOffset(Vector3::new(0.0, 0.0, 0.0))?;
+                    bd.visual.SetSize(size)?;
+                    if !bd.using_path_clip {
+                        bd.visual.SetClip(&bd.path_clip)?;
+                        bd.using_path_clip = true;
+                    }
+                } else {
+                    bd.visual.SetOffset(Vector3::new(pill_x, pill_y, 0.0))?;
+                    bd.visual.SetSize(Vector2::new(pill_w, pill_h))?;
+                    bd.clip_geo.SetSize(Vector2::new(clip_w, clip_h))?;
+                    bd.clip_geo.SetOffset(clip_offset)?;
+                    bd.clip_geo
+                        .SetCornerRadius(Vector2::new(radius_px, radius_px))?;
+                    if bd.using_path_clip {
+                        bd.visual.SetClip(&bd.rect_clip)?;
+                        bd.using_path_clip = false;
+                    }
+                }
                 if !bd.attached {
                     self.backdrop_layer.Children()?.InsertAtTop(&bd.visual)?;
                     bd.attached = true;
                 }
-                if let Some(bulge) = layout.bulge
-                    && bulge.height > 0.25
-                {
-                    // Worked out on the horizontal layout (x along the bar, the bulge
-                    // rising from the pill's top), then turned into the window frame.
-                    let flat = layout.horizontal();
-                    let fx = (flat.pill.x * dpi_scale).round();
-                    let fy = (flat.pill.y * dpi_scale).round();
-                    let fw = (flat.pill.width * dpi_scale).round().max(1.0);
-                    let bh = bulge.height * dpi_scale;
-                    let bw = (bulge.half_width * 0.72 * dpi_scale).min(fw * 0.5);
-                    let bcx = (bulge.center_x * dpi_scale)
-                        .clamp(fx + radius_px, (fx + fw - radius_px).max(fx));
-                    let bx = (bcx - bw).max(fx);
-                    let by = (fy - bh).max(0.0);
-                    let rect_w = ((bcx + bw).min(fx + fw) - bx).max(1.0);
-                    let rect_h = (fy - by).max(1.0);
-                    let (visual_rect, center, radii) = if column {
-                        let across = flat.window_height * dpi_scale;
-                        let turned = turn_rect(
-                            position,
-                            across,
-                            pixel_core::layout::Rect {
-                                x: bx,
-                                y: by,
-                                width: rect_w,
-                                height: rect_h,
-                            },
-                        );
-                        let along = bcx - bx;
-                        let center = if position == BarPosition::Left {
-                            Vector2::new(0.0, along)
-                        } else {
-                            Vector2::new(turned.width, along)
-                        };
-                        (turned, center, Vector2::new(bh, bw))
-                    } else {
-                        (
-                            pixel_core::layout::Rect {
-                                x: bx,
-                                y: by,
-                                width: rect_w,
-                                height: rect_h,
-                            },
-                            Vector2::new(bcx - bx, rect_h),
-                            Vector2::new(bw, bh),
-                        )
-                    };
-                    bd.bulge_visual
-                        .SetOffset(Vector3::new(visual_rect.x, visual_rect.y, 0.0))?;
-                    bd.bulge_visual
-                        .SetSize(Vector2::new(visual_rect.width, visual_rect.height))?;
-                    bd.bulge_geo.SetCenter(center)?;
-                    bd.bulge_geo.SetRadius(radii)?;
-                    if !bd.bulge_attached {
-                        self.backdrop_layer
-                            .Children()?
-                            .InsertAtTop(&bd.bulge_visual)?;
-                        bd.bulge_attached = true;
-                    }
-                } else if bd.bulge_attached {
-                    self.backdrop_layer.Children()?.Remove(&bd.bulge_visual)?;
-                    bd.bulge_attached = false;
-                }
             }
-        } else if let Some(bd) = &mut self.backdrop {
-            if bd.attached {
-                self.backdrop_layer.Children()?.Remove(&bd.visual)?;
-                bd.attached = false;
-            }
-            if bd.bulge_attached {
-                self.backdrop_layer.Children()?.Remove(&bd.bulge_visual)?;
-                bd.bulge_attached = false;
-            }
+        } else if let Some(bd) = &mut self.backdrop
+            && bd.attached
+        {
+            self.backdrop_layer.Children()?.Remove(&bd.visual)?;
+            bd.attached = false;
         }
 
         // 2. Independently cached Direct2D layers: pill chrome, music, limits, weather,
@@ -2361,10 +2370,191 @@ fn paint_circle(canvas: &Canvas<'_>, cx: f32, cy: f32, radius: f32, color: Color
     Ok(())
 }
 
+/// Geometry parameters (in physical pixels, horizontal frame) for a bulged pill.
+/// Shared between `paint_bulged_pill` (Direct2D chrome) and `BulgedPillSource`
+/// (DirectComposition glass backdrop clip) so both trace the exact same silhouette.
+#[derive(Clone, Copy)]
+struct BulgedPillGeom {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    bulge_cx: f32,
+    bulge_h: f32,
+    bulge_hw: f32,
+    style: BarStyle,
+    position: BarPosition,
+    across_px: f32,
+}
+
+impl BulgedPillGeom {
+    fn lift_at(&self, px: f32) -> f32 {
+        if self.bulge_hw <= 0.0 || self.bulge_h <= 0.0 {
+            return 0.0;
+        }
+        let top_left = self.x + self.r;
+        let top_right = (self.x + self.w - self.r).max(top_left);
+        let dx = (px.clamp(top_left, top_right) - self.bulge_cx).abs();
+        if dx >= self.bulge_hw {
+            return 0.0;
+        }
+        let t = dx / self.bulge_hw;
+        self.bulge_h * 0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+    }
+
+    fn build_path(
+        &self,
+        factory: &ID2D1Factory,
+        inset: f32,
+    ) -> windows::core::Result<ID2D1PathGeometry> {
+        let bottom_y = self.y + self.h;
+        let right_x = self.x + self.w;
+        let top_left = self.x + self.r;
+        let top_right = (right_x - self.r).max(top_left);
+        let bulge_l = (self.bulge_cx - self.bulge_hw).clamp(top_left, top_right);
+        let bulge_r = (self.bulge_cx + self.bulge_hw).clamp(top_left, top_right);
+
+        // Where the straight top edge meets each rounded end: how far the hump lifts it
+        // and how steeply it is still climbing there (toward the pill's middle). The end
+        // caps start from these so the edge stays one smooth curve into the corner.
+        let lift_l = self.lift_at(top_left);
+        let lift_r = self.lift_at(top_right);
+        let slope_l = (self.lift_at(top_left + 1.0) - lift_l).clamp(0.0, 1.0);
+        let slope_r = (self.lift_at(top_right - 1.0) - lift_r).clamp(0.0, 1.0);
+        // Control-point distance that makes a cubic Bézier a quarter circle.
+        const KAPPA: f32 = 0.552_284_8;
+
+        let ix = self.x + inset;
+        let iy = self.y + inset;
+        let irx = right_x - inset;
+        let iby = match self.style {
+            BarStyle::Floating => bottom_y - inset,
+            BarStyle::Notch => bottom_y,
+        };
+        let ir = (self.r - inset).max(0.0);
+
+        // SAFETY: Direct2D factory and path sink are valid for the duration of construction.
+        unsafe {
+            let geo = factory.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+            sink.BeginFigure(Vector2::new(ix + ir, iy - lift_l), D2D1_FIGURE_BEGIN_FILLED);
+            if bulge_r > bulge_l + 1.0 {
+                if bulge_l > ix + ir + 0.5 {
+                    sink.AddLine(Vector2::new(bulge_l, iy));
+                }
+                const STEPS: usize = 48;
+                for step in 1..=STEPS {
+                    let frac = step as f32 / STEPS as f32;
+                    let sx = bulge_l + (bulge_r - bulge_l) * frac;
+                    let sy = iy - self.lift_at(sx);
+                    sink.AddLine(Vector2::new(sx, sy));
+                }
+            }
+            sink.AddLine(Vector2::new(irx - ir, iy - lift_r));
+            // Top-right corner: leaves the top edge along the hump's own slope
+            // and lands vertically on the side (a plain quarter circle at rest).
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2::new(irx - ir + KAPPA * ir, iy - lift_r + KAPPA * ir * slope_r),
+                point2: Vector2::new(irx, iy + ir - KAPPA * (ir + lift_r)),
+                point3: Vector2::new(irx, iy + ir),
+            });
+            match self.style {
+                BarStyle::Floating => {
+                    sink.AddLine(Vector2::new(irx, iby - ir));
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: Vector2::new(irx - ir, iby),
+                        size: D2D_SIZE_F {
+                            width: ir,
+                            height: ir,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    sink.AddLine(Vector2::new(ix + ir, iby));
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: Vector2::new(ix, iby - ir),
+                        size: D2D_SIZE_F {
+                            width: ir,
+                            height: ir,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                }
+                BarStyle::Notch => {
+                    sink.AddLine(Vector2::new(irx, iby));
+                    sink.AddLine(Vector2::new(ix, iby));
+                }
+            }
+            sink.AddLine(Vector2::new(ix, iy + ir));
+            // Top-left corner, mirrored: up the side and into the hump's slope.
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2::new(ix, iy + ir - KAPPA * (ir + lift_l)),
+                point2: Vector2::new(ix + ir - KAPPA * ir, iy - lift_l + KAPPA * ir * slope_l),
+                point3: Vector2::new(ix + ir, iy - lift_l),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(geo)
+        }
+    }
+
+    fn build_window_geometry(
+        &self,
+        factory: &ID2D1Factory,
+    ) -> windows::core::Result<ID2D1Geometry> {
+        let path = self.build_path(factory, 0.0)?;
+        if self.position == BarPosition::Bottom {
+            return path.cast();
+        }
+        let (flip, shift) = if self.position == BarPosition::Left {
+            (-1.0, self.across_px)
+        } else {
+            (1.0, 0.0)
+        };
+        let turned = Matrix3x2 {
+            M11: 0.0,
+            M12: 1.0,
+            M21: flip,
+            M22: 0.0,
+            M31: shift,
+            M32: 0.0,
+        };
+        // SAFETY: `factory` and `path` belong to the same Direct2D factory.
+        let transformed = unsafe { factory.CreateTransformedGeometry(&path, &turned)? };
+        transformed.cast()
+    }
+}
+
+#[windows::core::implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct BulgedPillSource {
+    factory: ID2D1Factory,
+    geom: BulgedPillGeom,
+}
+
+impl IGeometrySource2D_Impl for BulgedPillSource_Impl {}
+
+impl IGeometrySource2DInterop_Impl for BulgedPillSource_Impl {
+    fn GetGeometry(&self) -> windows::core::Result<ID2D1Geometry> {
+        self.geom.build_window_geometry(&self.factory)
+    }
+
+    fn TryGetGeometryUsingFactory(
+        &self,
+        factory: windows::core::Ref<'_, ID2D1Factory>,
+    ) -> windows::core::Result<ID2D1Geometry> {
+        let f = factory.as_ref().unwrap_or(&self.factory);
+        self.geom.build_window_geometry(f)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_bulged_pill(
     dc: &ID2D1DeviceContext,
-    layout: &BarLayout,
+    _layout: &BarLayout,
     x: f32,
     y: f32,
     w: f32,
@@ -2384,24 +2574,22 @@ fn paint_bulged_pill(
     let border_f = color_f(border);
     let bottom_y = y + h;
     let right_x = x + w;
-    let cx = bulge.center_x * dpi;
-    let bw = bulge.half_width * dpi;
-
     let top_left = x + r;
     let top_right = (right_x - r).max(top_left);
-    let bulge_l = (cx - bw).clamp(top_left, top_right);
-    let bulge_r = (cx + bw).clamp(top_left, top_right);
 
-    let lift_at = |px: f32| -> f32 { layout.bulge_lift_at(px / dpi) * dpi };
-    // Where the straight top edge meets each rounded end: how far the hump lifts it
-    // and how steeply it is still climbing there (toward the pill's middle). The end
-    // caps start from these so the edge stays one smooth curve into the corner.
-    let lift_l = lift_at(top_left);
-    let lift_r = lift_at(top_right);
-    let slope_l = (lift_at(top_left + 1.0) - lift_l).clamp(0.0, 1.0);
-    let slope_r = (lift_at(top_right - 1.0) - lift_r).clamp(0.0, 1.0);
-    // Control-point distance that makes a cubic Bézier a quarter circle.
-    const KAPPA: f32 = 0.552_284_8;
+    let geom = BulgedPillGeom {
+        x,
+        y,
+        w,
+        h,
+        r,
+        bulge_cx: bulge.center_x * dpi,
+        bulge_h: bulge.height * dpi,
+        bulge_hw: bulge.half_width * dpi,
+        style,
+        position: BarPosition::Bottom,
+        across_px: 0.0,
+    };
 
     // SAFETY: Direct2D factory, geometries and brushes live through the draw calls.
     unsafe {
@@ -2409,95 +2597,20 @@ fn paint_bulged_pill(
         let fill_brush = dc.CreateSolidColorBrush(&fill_f, None)?;
         let border_brush = dc.CreateSolidColorBrush(&border_f, None)?;
 
-        let build_path =
-            |inset: f32| -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
-                let ix = x + inset;
-                let iy = y + inset;
-                let irx = right_x - inset;
-                let iby = match style {
-                    BarStyle::Floating => bottom_y - inset,
-                    BarStyle::Notch => bottom_y,
-                };
-                let ir = (r - inset).max(0.0);
-                let geo = factory.CreatePathGeometry()?;
-                let sink = geo.Open()?;
-                sink.BeginFigure(Vector2::new(ix + ir, iy - lift_l), D2D1_FIGURE_BEGIN_FILLED);
-                if bulge_r > bulge_l + 1.0 {
-                    if bulge_l > ix + ir + 0.5 {
-                        sink.AddLine(Vector2::new(bulge_l, iy));
-                    }
-                    const STEPS: usize = 48;
-                    for step in 1..=STEPS {
-                        let frac = step as f32 / STEPS as f32;
-                        let sx = bulge_l + (bulge_r - bulge_l) * frac;
-                        let sy = iy - lift_at(sx);
-                        sink.AddLine(Vector2::new(sx, sy));
-                    }
-                }
-                sink.AddLine(Vector2::new(irx - ir, iy - lift_r));
-                // Top-right corner: leaves the top edge along the hump's own slope
-                // and lands vertically on the side (a plain quarter circle at rest).
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                    point1: Vector2::new(irx - ir + KAPPA * ir, iy - lift_r + KAPPA * ir * slope_r),
-                    point2: Vector2::new(irx, iy + ir - KAPPA * (ir + lift_r)),
-                    point3: Vector2::new(irx, iy + ir),
-                });
-                match style {
-                    BarStyle::Floating => {
-                        sink.AddLine(Vector2::new(irx, iby - ir));
-                        sink.AddArc(&D2D1_ARC_SEGMENT {
-                            point: Vector2::new(irx - ir, iby),
-                            size: D2D_SIZE_F {
-                                width: ir,
-                                height: ir,
-                            },
-                            rotationAngle: 0.0,
-                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                            arcSize: D2D1_ARC_SIZE_SMALL,
-                        });
-                        sink.AddLine(Vector2::new(ix + ir, iby));
-                        sink.AddArc(&D2D1_ARC_SEGMENT {
-                            point: Vector2::new(ix, iby - ir),
-                            size: D2D_SIZE_F {
-                                width: ir,
-                                height: ir,
-                            },
-                            rotationAngle: 0.0,
-                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                            arcSize: D2D1_ARC_SIZE_SMALL,
-                        });
-                    }
-                    BarStyle::Notch => {
-                        sink.AddLine(Vector2::new(irx, iby));
-                        sink.AddLine(Vector2::new(ix, iby));
-                    }
-                }
-                sink.AddLine(Vector2::new(ix, iy + ir));
-                // Top-left corner, mirrored: up the side and into the hump's slope.
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                    point1: Vector2::new(ix, iy + ir - KAPPA * (ir + lift_l)),
-                    point2: Vector2::new(ix + ir - KAPPA * ir, iy - lift_l + KAPPA * ir * slope_l),
-                    point3: Vector2::new(ix + ir, iy - lift_l),
-                });
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink.Close()?;
-                Ok(geo)
-            };
-
-        let fill_geo = build_path(0.0)?;
+        let fill_geo = geom.build_path(&factory, 0.0)?;
         dc.FillGeometry(&fill_geo, &fill_brush, None);
-        let stroke_geo = build_path(stroke * 0.5)?;
+        let stroke_geo = geom.build_path(&factory, stroke * 0.5)?;
         dc.DrawGeometry(&stroke_geo, &border_brush, stroke, None);
 
         if let Some(hl) = highlight {
             let hl_f = color_f(hl);
             let hl_brush = dc.CreateSolidColorBrush(&hl_f, None)?;
-            let mut prev = Vector2::new(top_left, y + hl_offset - lift_at(top_left));
+            let mut prev = Vector2::new(top_left, y + hl_offset - geom.lift_at(top_left));
             const HL_STEPS: usize = 36;
             for step in 1..=HL_STEPS {
                 let frac = step as f32 / HL_STEPS as f32;
                 let sx = top_left + (top_right - top_left) * frac;
-                let next = Vector2::new(sx, y + hl_offset - lift_at(sx));
+                let next = Vector2::new(sx, y + hl_offset - geom.lift_at(sx));
                 dc.DrawLine(prev, next, &hl_brush, stroke, None);
                 prev = next;
             }
@@ -2509,4 +2622,83 @@ fn paint_bulged_pill(
         paint_notch_ears(dc, x, bottom_y, w, ear, fill)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixel_core::bar::{BarShape, BarSpec, layout_bar};
+    use windows::Win32::System::WinRT::{
+        CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+        DispatcherQueueOptions,
+    };
+
+    #[test]
+    fn glass_bulge_backdrop_builds_exact_composition_path_clip() -> Result<()> {
+        // SAFETY: Private dispatcher queue on this test thread.
+        let _queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })?
+        };
+        let gfx = Gfx::new()?;
+        let mut scene = BarScene::new(&gfx)?;
+        let spec = BarSpec {
+            shape: BarShape::Floating,
+            scale_percent: 100,
+            magnify_percent: 146,
+            magnify_enabled: true,
+            app_count: 5,
+            ..BarSpec::default()
+        };
+        let rest = layout_bar(spec, None, 0.0);
+        let target_x = rest.apps[1].icon.x + rest.apps[1].icon.width * 0.5;
+        let bulged = layout_bar(spec, Some(target_x), 1.0);
+        assert!(bulged.bulge.is_some());
+
+        let state = BarRenderState {
+            pointer: Some(target_x),
+            style: BarStyle::Floating,
+            background: BarBackground::Glass,
+            apps: Vec::new(),
+            webs: Vec::new(),
+            media: None,
+            limits: BarLimitsData::default(),
+            weather: None,
+            extras: Vec::new(),
+            network: Network::Offline,
+            volume: Volume {
+                level: 2,
+                percent: 50,
+                muted: false,
+            },
+            tray_icons: Vec::new(),
+            input_language: None,
+            battery_percent: None,
+            time_text: "12:00".to_owned(),
+            date_text: "26/12/2026".to_owned(),
+            selected_app: None,
+        };
+
+        scene.render(&gfx, &bulged, &state, 1.25, true)?;
+        let Some(bd) = scene.backdrop.as_ref() else {
+            anyhow::bail!("glass backdrop not created");
+        };
+        assert!(bd.attached);
+        assert!(bd.using_path_clip);
+        assert!(
+            bd.last_path_key.is_some(),
+            "CompositionPath::Create(&BulgedPillSource) must succeed"
+        );
+
+        scene.render(&gfx, &rest, &state, 1.25, true)?;
+        let Some(bd) = scene.backdrop.as_ref() else {
+            anyhow::bail!("glass backdrop not kept");
+        };
+        assert!(bd.attached);
+        assert!(!bd.using_path_clip);
+        Ok(())
+    }
 }

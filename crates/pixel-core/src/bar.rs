@@ -846,11 +846,29 @@ fn layout_horizontal(mut spec: BarSpec, pointer_x: Option<f32>, hover_strength: 
     };
 
     // Smooth upper-edge bulge centered under the pointer when over the icon zone.
+    // Driven by `hover` across the icon span (rather than `max_slot_mag`) so the
+    // bulge height stays steady when gliding across the gaps between icons.
     let bulge = if let Some(px) = pointer_x
         && peak_extra > 0.001
+        && hover > 0.001
         && max_slot_mag > 1.005
     {
-        let strength = ((max_slot_mag - 1.0) / peak_extra).clamp(0.0, 1.0);
+        let zone_left = slots_origin_x + 0.5 * pitch;
+        let zone_right = slots_origin_x + (total_left_slots as f32 - 0.5) * pitch;
+        let zone_dist = if px < zone_left {
+            (zone_left - px) / pitch.max(1.0)
+        } else if px > zone_right {
+            (px - zone_right) / pitch.max(1.0)
+        } else {
+            0.0
+        };
+        let zone_weight = if zone_dist >= GAUSSIAN_CUTOFF_SLOTS {
+            0.0
+        } else {
+            let u = zone_dist / GAUSSIAN_SIGMA_SLOTS;
+            (-0.5 * u * u).exp()
+        };
+        let strength = (hover * zone_weight).clamp(0.0, 1.0);
         let bulge_h = max_bulge * strength;
         if bulge_h > 0.25 {
             let clamped_cx = px.clamp(pill_x + radius, (pill_x + pill_w - radius).max(pill_x));
@@ -1721,11 +1739,21 @@ mod tests {
         let hover_cx = hovered.pill.x + hovered.pill.width * 0.5;
         assert!((rest_cx - hover_cx).abs() < 0.05);
 
-        // Upper edge bulge: 11.2 DIP peak at center, ±160 DIP span, 0 outside.
+        // Upper edge bulge: 11.2 DIP peak at center, ±160 DIP span, 0 outside,
+        // and stays steady when gliding across the gap between adjacent icons.
         let Some(bulge) = hovered.bulge else {
             panic!("bulge present over app");
         };
         assert!((bulge.height - BASE_BULGE_HEIGHT).abs() < 0.2);
+        let Some(between_bulge) = between.bulge else {
+            panic!("bulge present between adjacent apps");
+        };
+        assert!(
+            (between_bulge.height - bulge.height).abs() < 0.05,
+            "bulge should not dip between icons: over={} between={}",
+            bulge.height,
+            between_bulge.height
+        );
         assert!((bulge.half_width - BASE_BULGE_HALF_WIDTH).abs() < 0.1);
         assert!((hovered.bulge_lift_at(bulge.center_x) - bulge.height).abs() < 0.01);
         assert_eq!(

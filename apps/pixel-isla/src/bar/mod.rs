@@ -500,6 +500,7 @@ struct BarSurface {
     apps: Vec<BarRenderApp>,
     win_origin: POINT,
     pointer_x: Option<f32>,
+    pointer_target_x: Option<f32>,
     hovered: Option<BarHit>,
     pressed_app: Option<usize>,
     preview_selected_app: Option<usize>,
@@ -1595,6 +1596,7 @@ impl BarApp {
                 y: monitor.screen.bottom - 100,
             },
             pointer_x: None,
+            pointer_target_x: None,
             hovered: None,
             pressed_app: None,
             preview_selected_app: None,
@@ -2058,9 +2060,10 @@ impl BarApp {
         if !self.anim_timer_active {
             self.last_anim_tick = Instant::now();
             self.anim_timer_active = true;
-            // SAFETY: 60 fps animation timer on our own coordinator window; killed when settled.
+            // SAFETY: ~60 fps animation timer on our own coordinator window; killed when settled.
+            // 10 ms avoids Windows' 15.6 ms timer quantization rounding 16 ms up to 31.25 ms (~32 fps).
             unsafe {
-                let _ = SetTimer(Some(self.host_hwnd), TIMER_ANIM, 16, None);
+                let _ = SetTimer(Some(self.host_hwnd), TIMER_ANIM, 10, None);
             }
         }
     }
@@ -2287,6 +2290,7 @@ impl BarApp {
                 // rest, never with a stale magnification or hover.
                 surface.hover_anim.set_immediate(0.0);
                 surface.pointer_x = None;
+                surface.pointer_target_x = None;
                 surface.hovered = None;
                 surface.tracking_leave = false;
             }
@@ -2594,30 +2598,50 @@ impl BarApp {
         let y_dip = y_px as f32 / surface.monitor.scale;
         let hit = surface.layout.hit_test(x_dip, y_dip);
         let prev_hit = surface.hovered;
-        let prev_x = surface.pointer_x;
         // Position along the bar: x for a bottom bar, y for a column.
         let along_dip = surface.layout.along(x_dip, y_dip);
         let in_icon_zone = surface
             .layout
             .right
             .is_none_or(|r| along_dip < r.separator_x);
-        surface.pointer_x = Some(along_dip);
         surface.hovered = hit;
         if surface.preview_selected_app.is_some() {
             surface.preview_selected_app = None;
         }
         let mut need_anim = false;
+        let mut pointer_moved = false;
         if self.config.bar.magnify_enabled {
             if in_icon_zone {
+                let prev_target = surface.pointer_target_x;
+                surface.pointer_target_x = Some(along_dip);
+                if surface.pointer_x.is_none() {
+                    // First entry from rest: rise right under the pointer without sliding in.
+                    surface.pointer_x = Some(along_dip);
+                    pointer_moved = true;
+                } else if surface
+                    .pointer_x
+                    .is_some_and(|cur| (cur - along_dip).abs() > 0.25)
+                {
+                    need_anim = true;
+                }
+                if prev_target.is_none_or(|px| (px - along_dip).abs() > 0.25) {
+                    pointer_moved = true;
+                }
                 surface.hover_anim.animate_to(1.0, DOCK_ENTER_MS);
             } else {
+                // Keep the last icon-zone x while retracting so the bulge never slides
+                // into the right-side widgets as it shrinks.
                 surface.hover_anim.animate_to(0.0, DOCK_EXIT_MS);
             }
             if !surface.hover_anim.is_settled() {
                 need_anim = true;
             }
+        } else {
+            let prev_x = surface.pointer_x;
+            surface.pointer_x = Some(along_dip);
+            surface.pointer_target_x = Some(along_dip);
+            pointer_moved = prev_x.is_none_or(|px| (px - along_dip).abs() > 0.25);
         }
-        let hover_active = surface.hover_anim.value > 0.001;
         if need_anim {
             self.ensure_anim_timer();
         }
@@ -2625,12 +2649,7 @@ impl BarApp {
             self.update_preview_hover(surface_idx, hit);
             self.update_tooltip_hover(surface_idx, hit);
         }
-        // Only repaint when magnification is active or pointer/hit actually changed,
-        // and at most once per frame however fast the mouse reports.
-        let pointer_moved = prev_x.is_none_or(|px| (px - along_dip).abs() > 0.25);
-        if (self.config.bar.magnify_enabled && (in_icon_zone || hover_active) && pointer_moved)
-            || prev_hit != hit
-        {
+        if prev_hit != hit || (pointer_moved && !need_anim && !self.config.bar.magnify_enabled) {
             self.mark_dirty(surface_idx, Dirty::Fast);
             self.request_frame();
         }
@@ -2707,6 +2726,7 @@ impl BarApp {
                 }
             } else {
                 surface.pointer_x = None;
+                surface.pointer_target_x = None;
             }
             if surface.hidden_by_maximized && surface.revealed_from_edge {
                 arm_hide = true;
@@ -3218,10 +3238,29 @@ impl BarApp {
             let mut changed = false;
             {
                 let surface = &mut self.surfaces[idx];
-                if surface.pressed_app.is_none() && !surface.hover_anim.is_settled() {
-                    changed |= surface.hover_anim.step_ms(dt_ms);
+                if surface.pressed_app.is_none() {
+                    if !surface.hover_anim.is_settled() {
+                        changed |= surface.hover_anim.step_ms(dt_ms);
+                    }
+                    if let (Some(cur), Some(target)) = (surface.pointer_x, surface.pointer_target_x)
+                    {
+                        let diff = target - cur;
+                        if diff.abs() <= 0.25 {
+                            if diff.abs() > 1e-4 {
+                                surface.pointer_x = Some(target);
+                                changed = true;
+                            }
+                        } else {
+                            // Exponential smoothing (~28 ms time constant) keeps glide silky at 60 fps
+                            // and settles cleanly so the timer stops at rest (0% idle CPU).
+                            let alpha = 1.0 - (-dt_ms / 28.0).exp();
+                            surface.pointer_x = Some(cur + diff * alpha);
+                            changed = true;
+                        }
+                    }
                     if surface.hover_anim.is_settled() && surface.hover_anim.target == 0.0 {
                         surface.pointer_x = None;
+                        surface.pointer_target_x = None;
                     }
                 }
                 if !surface.slide_anim.is_settled() {
@@ -3249,7 +3288,12 @@ impl BarApp {
         }
 
         let mut any_moving = self.surfaces.iter().any(|s| {
-            (s.pressed_app.is_none() && !s.hover_anim.is_settled()) || !s.slide_anim.is_settled()
+            let pointer_chasing = match (s.pointer_x, s.pointer_target_x) {
+                (Some(cur), Some(target)) => (target - cur).abs() > 0.25,
+                _ => false,
+            };
+            (s.pressed_app.is_none() && (!s.hover_anim.is_settled() || pointer_chasing))
+                || !s.slide_anim.is_settled()
         });
         if let Some(start) = &mut self.start_popup {
             any_moving |= start.step_anim(&self.gfx, dt_ms);
@@ -5342,11 +5386,11 @@ fn is_point_in_interactive_area(layout: &BarLayout, x_dip: f32, y_dip: f32) -> b
     {
         return true;
     }
-    layout
-        .apps
-        .iter()
+    std::iter::once(&layout.start)
+        .chain(layout.apps.iter())
+        .chain(layout.overflow.iter())
         .chain(layout.webs.iter())
-        .any(|slot| contains(slot.icon))
+        .any(|slot| contains(slot.hit))
 }
 
 unsafe extern "system" fn win_event_proc(

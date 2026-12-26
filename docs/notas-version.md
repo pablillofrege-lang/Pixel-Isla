@@ -1,7 +1,7 @@
-**Arreglos de la 0.1.2**
+**Arreglos de la 0.1.3**
 
-- Al subir o bajar el volumen ya no aparece a trozos el aviso de Windows: solo se ve el de la isla.
-- Pulsar dos veces la tecla Windows vuelve a abrir y cerrar el Inicio de Pixel Isla, sin que salga el de Windows. Alt+Tab también responde con una ventana de Pixel Isla delante.
+- En la barra con fondo de cristal, el desenfoque del efecto dock ahora sigue exactamente la curva de la barra y ya no asoma una sombra gris por encima al pasar el ratón.
+- El movimiento del efecto dock es más suave y estable: el bulto no oscila al pasar entre iconos, no se arrastra hacia los widgets al salir a la derecha y no se corta en los huecos entre iconos ampliados.
 
 Si ya tenías Pixel Isla, abre el instalador nuevo encima: conserva tus ajustes.
 

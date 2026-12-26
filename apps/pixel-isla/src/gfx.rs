@@ -210,6 +210,13 @@ impl Gfx {
         Ok(())
     }
 
+    /// Returns the Direct2D factory backing this graphics device, used to build
+    /// exact path geometries for DirectComposition clips.
+    pub(crate) fn d2d_factory(&self) -> Result<windows::Win32::Graphics::Direct2D::ID2D1Factory> {
+        // SAFETY: `_d2d` is live for the lifetime of `self`.
+        unsafe { Ok(self._d2d.GetFactory()?) }
+    }
+
     /// Creates a `width` × `height` pixel surface, draws on it, and returns it
     /// as a brush for a visual.
     fn draw(
