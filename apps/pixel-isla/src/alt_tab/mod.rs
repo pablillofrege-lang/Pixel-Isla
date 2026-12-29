@@ -337,12 +337,13 @@ impl AltTab {
         monitor: SwitchMonitor,
         front: isize,
         backwards: bool,
+        game_owns_screen: impl Fn() -> bool,
     ) -> bool {
         if windows.is_empty() {
             return false;
         }
-        match self.try_open(windows, style, monitor, front, backwards) {
-            Ok(()) => true,
+        match self.try_open(windows, style, monitor, front, backwards, game_owns_screen) {
+            Ok(shown) => shown,
             Err(error) => {
                 pixel_shell::log::line(&format!("Alt+Tab propio: no se pudo abrir: {error:#}"));
                 self.hide();
@@ -358,7 +359,8 @@ impl AltTab {
         monitor: SwitchMonitor,
         front: isize,
         backwards: bool,
-    ) -> Result<()> {
+        game_owns_screen: impl Fn() -> bool,
+    ) -> Result<bool> {
         self.hide();
         let skip_current = windows.first().is_some_and(|w| w.hwnd == front);
         let mut session = SwitcherSession::open(windows, skip_current);
@@ -408,6 +410,9 @@ impl AltTab {
         scene.set_items(&items)?;
         scene.apply(&first, &items, session.selected)?;
         self.root_to_target(&scene)?;
+        if game_owns_screen() {
+            return Ok(false);
+        }
         // SAFETY: Positions and shows our own popup without activating it.
         unsafe {
             SetWindowPos(
@@ -450,7 +455,7 @@ impl AltTab {
             opened: Instant::now(),
             chosen: None,
         });
-        Ok(())
+        Ok(true)
     }
 
     fn root_to_target(&self, scene: &SwitcherScene) -> Result<()> {
@@ -481,7 +486,13 @@ impl AltTab {
     /// The window to bring to the front, and the switcher goes away.
     pub fn commit(&mut self) -> Option<isize> {
         let chosen = self.open.as_ref()?.session.selected_item().map(|w| w.hwnd);
-        self.begin_close(chosen);
+        if chosen.is_some() {
+            // Gone before the window comes, without fading: a game going back to
+            // exclusive full screen under our fading window froze for 5 seconds.
+            self.hide();
+        } else {
+            self.begin_close(None);
+        }
         chosen
     }
 

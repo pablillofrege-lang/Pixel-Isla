@@ -62,18 +62,18 @@ use windows::{
             Shell::{DragAcceptFiles, HDROP},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GWLP_USERDATA,
-                GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, HWND_TOPMOST,
-                IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, PBT_APMPOWERSTATUSCHANGE,
-                PBT_APMRESUMEAUTOMATIC, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-                SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA,
-                WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-                WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONDOWN,
-                WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-                WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_POPUP,
+                GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+                HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE,
+                PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PostQuitMessage, RegisterClassW,
+                RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SW_HIDE,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer,
+                SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_CAPTURECHANGED, WM_CLOSE,
+                WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
+                WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+                WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_TIMECHANGE,
+                WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
+                WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -90,7 +90,7 @@ use super::{
         MSG_LAST, MSG_MEDIA, MSG_MORPH_DONE, MSG_SCREENSHOT, MSG_SCREENSHOT_CAPTURED, MSG_SPECTRUM,
         MSG_WIDGETS_NET, TIMER_CLOCK, TIMER_COVER_RETRY, TIMER_FILE_DRAG, TIMER_FULLSCREEN,
         TIMER_HOVER, TIMER_LEAVE, TIMER_METAL, TIMER_MORPH_FALLBACK, TIMER_PROGRESS,
-        TIMER_SAVE_PANEL, TIMER_TOAST, TIMER_TRIM,
+        TIMER_SAVE_PANEL, TIMER_SCREENS, TIMER_TOAST, TIMER_TRIM,
     },
     module::{
         Command, Cx, Effect, LogEntry, Module, Part, PillFace, Pointer, Seen, Shared, TabId,
@@ -111,6 +111,8 @@ const STRIP_EXTRA_MS: u32 = 50;
 const LEAVE_GRACE_MS: u32 = 250;
 const FULLSCREEN_CHECK_MS: u32 = 3000;
 const COVER_RETRY_MS: u32 = 200;
+/// How long the screens must stay the same before the island moves with them.
+const SCREENS_SETTLE_MS: u32 = 700;
 const FILE_DRAG_CHECK_MS: u32 = 250;
 const TRIM_DELAY_MS: u32 = 3000;
 const SAVE_PANEL_DEBOUNCE_MS: u32 = 1500;
@@ -1442,6 +1444,7 @@ impl Host {
                 }
             }
             TIMER_FULLSCREEN | TIMER_COVER_RETRY => self.read_cover(),
+            TIMER_SCREENS => self.screens_settled(),
             TIMER_MORPH_FALLBACK => self.finish_morph(),
             TIMER_TRIM if self.pose != Pose::Card => power::trim_memory(),
             TIMER_SAVE_PANEL => self.flush_last_panel(),
@@ -3106,12 +3109,17 @@ impl Host {
             self.cancel(TIMER_FULLSCREEN);
         }
         self.input(Input::Cover(cover));
+        if cover == Cover::Fullscreen && self.pose == Pose::Hidden && self.morphing {
+            // No goodbye over a game: it is gone at once.
+            self.finish_morph();
+        }
     }
 
     fn display_changed(&mut self) {
         pixel_shell::brightness::request_refresh();
         let Some(monitor) = resolve_monitor(&self.shared.config) else {
-            // Between two modes there may be none; another message follows.
+            // Between two modes there may be none: it is looked at again later.
+            self.arm(TIMER_SCREENS, SCREENS_SETTLE_MS);
             return;
         };
         let layout = Layout::new(
@@ -3120,9 +3128,40 @@ impl Host {
             monitor.screen,
             monitor.scale,
         );
+        if layout.screen == self.layout.screen && layout.metrics == self.layout.metrics {
+            // Repeated notice, or only the work area changed.
+            self.cancel(TIMER_SCREENS);
+            // First whether a game is in front: `place` must not raise over it.
+            self.read_cover();
+            if self.moved_away() {
+                self.place();
+            }
+        } else {
+            // A game entering full screen changes the screens several times:
+            // coming to the front in the middle makes Windows throw it out.
+            self.arm(TIMER_SCREENS, SCREENS_SETTLE_MS);
+        }
+    }
+
+    /// The screens stopped changing: the island takes its place on the new ones.
+    fn screens_settled(&mut self) {
+        let Some(monitor) = resolve_monitor(&self.shared.config) else {
+            // Still between two modes: look again.
+            self.arm(TIMER_SCREENS, SCREENS_SETTLE_MS);
+            return;
+        };
+        if pixel_shell::tracker::screen_is_covered_by_fullscreen(monitor.screen) {
+            // Out of sight before moving, if it hides from games.
+            self.covered(Some(Cover::Fullscreen));
+        }
+        let layout = Layout::new(
+            &self.shared.config,
+            self.placement,
+            monitor.screen,
+            monitor.scale,
+        );
         if layout.metrics == self.layout.metrics && layout.size == self.layout.size {
             self.layout = layout;
-            // Windows may have moved the window along with the monitors.
             self.place();
         } else {
             let rebuilt = self.rebuild(layout);
@@ -3131,11 +3170,29 @@ impl Host {
         self.read_cover();
     }
 
+    /// Whether Windows moved the window along with the monitors.
+    fn moved_away(&self) -> bool {
+        let Some(hwnd) = self.window.live() else {
+            return false;
+        };
+        let mut rect = RECT::default();
+        // SAFETY: Reads the rectangle of our own window.
+        unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+            && (rect.left, rect.top) != self.layout.origin
+    }
+
     fn place(&mut self) {
         let Some(hwnd) = self.window.live() else {
             return;
         };
         let Layout { origin, size, .. } = self.layout;
+        // Hidden, or with a game in front, it keeps its place in the order:
+        // `raise` puts it in front when it shows.
+        let flags = if self.visible && self.cover != Cover::Fullscreen {
+            SWP_NOACTIVATE
+        } else {
+            SWP_NOACTIVATE | SWP_NOZORDER
+        };
         // SAFETY: Our own window, moved without taking the focus.
         let placed = unsafe {
             SetWindowPos(
@@ -3145,7 +3202,7 @@ impl Host {
                 origin.1,
                 size.0,
                 size.1,
-                SWP_NOACTIVATE,
+                flags,
             )
         };
         self.check("posición", placed.map_err(Into::into));
@@ -3311,9 +3368,8 @@ mod tests {
     use pixel_config::IslandProgress;
     use pixel_core::island::toast::{PRIORITY_HUD, PRIORITY_NOTICE};
     use windows::{
-        System::DispatcherQueueController,
-        UI::Composition::ContainerVisual,
-        Win32::UI::WindowsAndMessaging::{IsWindow, SWP_NOZORDER},
+        System::DispatcherQueueController, UI::Composition::ContainerVisual,
+        Win32::UI::WindowsAndMessaging::IsWindow,
     };
 
     use super::*;

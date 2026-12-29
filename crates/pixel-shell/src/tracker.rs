@@ -536,6 +536,18 @@ pub fn foreground_is_fullscreen_app() -> bool {
     }
 }
 
+/// Whether the full-screen app in front owns the screen (exclusive Direct3D).
+/// Showing any window over it throws it out. A borderless game or a video is
+/// full screen too, but windows can be shown over it safely.
+#[must_use]
+pub fn foreground_is_exclusive_fullscreen() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    foreground_is_fullscreen_app()
+        // SAFETY: Read-only query. If it fails, assume the delicate case.
+        && unsafe { SHQueryUserNotificationState() }
+            .map_or(true, |state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
 /// Whether full-screen content covers this monitor, even when focus is on
 /// another display. A normally maximized window does not count.
 #[must_use]

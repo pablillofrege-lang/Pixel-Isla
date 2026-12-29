@@ -198,6 +198,11 @@ const TIMER_METAL: usize = 19;
 const METAL_MS: u32 = 110;
 /// Progress calls that arrived while the bar was busy.
 const TIMER_PROGRESS_RETRY: usize = 20;
+/// The screens changed: the bars are made again once they stop changing.
+const TIMER_SCREENS: usize = 40;
+/// A game entering full screen changes the screens two or three times in half a
+/// second, and only afterwards does its window fill them.
+const SCREENS_SETTLE_MS: u32 = 700;
 const PROGRESS_REPAINT_MS: u32 = 100;
 const DROP_REJECTED_HIDE_MS: u32 = 1_800;
 
@@ -553,6 +558,8 @@ struct BarApp {
     /// Wallpaper and the islands of the other screens; empty while their settings are off.
     services: crate::services::Services,
     surfaces: Vec<BarSurface>,
+    /// The screens are changing and the bars wait for `TIMER_SCREENS`.
+    screens_settling: bool,
     roster: Roster,
     tracker: WindowTracker,
     windows: Vec<TrackedWindow>,
@@ -747,6 +754,7 @@ impl BarApp {
             island,
             services: crate::services::Services::default(),
             surfaces: Vec::new(),
+            screens_settling: false,
             roster,
             tracker: WindowTracker::default(),
             windows: Vec::new(),
@@ -987,11 +995,26 @@ impl BarApp {
                     pixel_config::AltTabStyle::Flip3d => pixel_core::alt_tab::AltTabStyle::Flip3d,
                     pixel_config::AltTabStyle::Fan => pixel_core::alt_tab::AltTabStyle::Fan,
                 };
-                let front = pixel_shell::tracker::foreground_window();
-                let shown = monitor
-                    .is_some_and(|monitor| overlay.open(windows, style, monitor, front, backwards));
+                let front =
+                    pixel_shell::switcher::card_of(pixel_shell::tracker::foreground_window());
+                // Asked by the switcher right before showing, and not in the keyboard
+                // hook: the game may have taken the screen since the key was
+                // pressed, and the shell, which answers, may be slow.
+                let settling = self.screens_settling;
+                let game_owns_screen = || {
+                    if settling {
+                        pixel_shell::tracker::foreground_is_fullscreen_app()
+                    } else {
+                        pixel_shell::tracker::foreground_is_exclusive_fullscreen()
+                    }
+                };
+                let shown = monitor.is_some_and(|monitor| {
+                    overlay.open(windows, style, monitor, front, backwards, game_owns_screen)
+                });
                 if !shown {
-                    // Whatever fails, the user still gets an Alt+Tab.
+                    // Whatever fails, the user still gets an Alt+Tab. Ours goes
+                    // away whole: a queued Commit must find nothing to choose.
+                    overlay.hide();
                     key_hook::alt_tab_fall_back_to_windows();
                 }
             }
@@ -1494,16 +1517,37 @@ impl BarApp {
         self.taskbar_taken = false;
     }
 
-    fn rebuild_surfaces(&mut self) -> Result<()> {
-        self.reset_interaction();
-        self.surfaces.clear();
-        if !self.config.bar.enabled {
-            self.edge_triggers.sync(&[]);
-            return Ok(());
+    /// Closes what the bar of `idx` had open when a game takes its screen.
+    fn drop_popups_over_game(&mut self, idx: usize) {
+        let surface = &mut self.surfaces[idx];
+        surface.tracking_leave = false;
+        surface.left_bar_at = None;
+        // One still waiting to open has no screen of its own yet.
+        self.cancel_pending_preview();
+        if self.preview_surface == Some(idx) {
+            self.hide_preview_now();
         }
+        self.hide_tooltip();
+        if self.overflow_surface == idx {
+            self.hide_grid_popups();
+        }
+        if self.widget_card_surface == Some(idx) {
+            self.close_widget_card();
+        }
+        if self.menu_surface == Some(idx) {
+            if let Some(menu) = &mut self.context_menu {
+                menu.hide();
+            }
+            self.menu_open = false;
+            self.menu_surface = None;
+            self.active_menu_target = None;
+        }
+    }
 
+    /// The screens that get a bar, and which one is the main one.
+    fn bar_screens(&self) -> Result<Vec<(Monitor, bool)>> {
         let primary = system::primary_monitor().context("no se pudo leer el monitor principal")?;
-        let monitors = if self.config.bar.all_screens {
+        Ok(if self.config.bar.all_screens {
             let rects = system::monitor_rects();
             let mut list: Vec<(Monitor, bool)> = Vec::new();
             for rect in rects {
@@ -1522,8 +1566,69 @@ impl BarApp {
             list
         } else {
             vec![(primary, true)]
-        };
+        })
+    }
 
+    /// Windows announces a change of screens several times when a game starts,
+    /// often without any change at all: then the bars stay as they are.
+    fn on_display_changed(&mut self) {
+        let same = self.bar_screens().is_ok_and(|now| {
+            same_screens(self.surfaces.iter().map(|s| (&s.monitor, s.primary)), &now)
+        });
+        if same && !self.screens_settling {
+            let _ = self.refresh_all_surfaces();
+            self.services_follow_screens();
+            return;
+        }
+        // Previews and menus go with their bar: one waiting to open would come
+        // up over the game that is entering.
+        self.reset_interaction();
+        self.edge_triggers.sync(&[]);
+        for surface in &mut self.surfaces {
+            // SAFETY: Hides our own bar, now out of place, until it is made again.
+            unsafe {
+                let _ = ShowWindow(surface.hwnd, SW_HIDE);
+            }
+            surface.shown = false;
+        }
+        // SAFETY: One-shot timer on our own coordinator window; it starts over
+        // with each change.
+        if unsafe { SetTimer(Some(self.host_hwnd), TIMER_SCREENS, SCREENS_SETTLE_MS, None) } == 0 {
+            self.rebuild_or_give_back();
+            self.services_follow_screens();
+        } else {
+            self.screens_settling = true;
+        }
+    }
+
+    /// Screens may have come or gone: the islands and the wallpaper follow.
+    fn services_follow_screens(&mut self) {
+        self.services.apply(&self.config);
+        self.services.apply_snow(&self.gfx, &self.config.island);
+    }
+
+    fn on_screens_settled(&mut self) {
+        // SAFETY: Kills our own one-shot timer.
+        unsafe {
+            let _ = KillTimer(Some(self.host_hwnd), TIMER_SCREENS);
+        }
+        // Settings may have made the bars again meanwhile; the services still wait.
+        if std::mem::take(&mut self.screens_settling) {
+            self.rebuild_or_give_back();
+        }
+        self.services_follow_screens();
+    }
+
+    fn rebuild_surfaces(&mut self) -> Result<()> {
+        self.screens_settling = false;
+        self.reset_interaction();
+        self.surfaces.clear();
+        if !self.config.bar.enabled {
+            self.edge_triggers.sync(&[]);
+            return Ok(());
+        }
+
+        let monitors = self.bar_screens()?;
         for (index, (monitor, is_primary)) in monitors.into_iter().enumerate() {
             let surface = self.create_surface(index, monitor, is_primary)?;
             self.surfaces.push(surface);
@@ -1981,6 +2086,10 @@ impl BarApp {
 
     /// Refreshes every surface marked dirty, once.
     fn flush_dirty(&mut self) {
+        if self.screens_settling {
+            // The bars are made again, and refreshed, once the screens settle.
+            return;
+        }
         let mut any_full = false;
         for idx in 0..self.surfaces.len() {
             match std::mem::take(&mut self.surfaces[idx].dirty) {
@@ -2004,6 +2113,11 @@ impl BarApp {
     /// currently revealed (see `edge_watch`); none otherwise. Never over a game:
     /// its camera pans at the edge, and a right click there would open our menu.
     fn sync_edge_triggers(&mut self) {
+        if self.screens_settling {
+            // An animation frame gets here too: no strips until the bars are back.
+            self.edge_triggers.sync(&[]);
+            return;
+        }
         let wanted: Vec<(RECT, BarPosition)> = self
             .surfaces
             .iter()
@@ -2072,6 +2186,10 @@ impl BarApp {
     /// (pointer move and 16 ms dock/slide animation frames), skips `EnumWindows`
     /// maximized checks and reuses the already-built app list for 0-churn hover.
     fn refresh_surface(&mut self, idx: usize, full_sync: bool) -> Result<()> {
+        if self.screens_settling {
+            // These bars belong to screens that are no longer like that.
+            return Ok(());
+        }
         diag::refresh(full_sync);
         let monitor = self.surfaces[idx].monitor;
         let primary = self.surfaces[idx].primary;
@@ -2133,13 +2251,26 @@ impl BarApp {
             let was_hidden = self.surfaces[idx].hidden_by_maximized;
             let under_fullscreen =
                 pixel_shell::tracker::screen_is_covered_by_fullscreen(monitor.screen);
-            self.surfaces[idx].under_fullscreen = under_fullscreen;
-            let now_hidden = self.config.bar.hide_when_idle
+            let was_under =
+                std::mem::replace(&mut self.surfaces[idx].under_fullscreen, under_fullscreen);
+            // A game hides the bar whatever the settings say.
+            let now_hidden = under_fullscreen
+                || self.config.bar.hide_when_idle
                 || (self.config.bar.hide_over_maximized
-                    && (under_fullscreen
-                        || pixel_shell::cover::front_window_fills_height(monitor.screen)));
+                    && pixel_shell::cover::front_window_fills_height(monitor.screen));
+            // A bar just made has nothing to slide away: it is born hidden.
+            let newborn = self.surfaces[idx].placed.is_none();
             self.surfaces[idx].hidden_by_maximized = now_hidden;
-            if !now_hidden {
+            if under_fullscreen {
+                // Gone at once, without the slide: a window of ours moving over a
+                // game in exclusive full screen makes Windows throw the game out.
+                let surface = &mut self.surfaces[idx];
+                surface.revealed_from_edge = false;
+                surface.slide_anim.set_immediate(0.0);
+                if !was_under {
+                    self.drop_popups_over_game(idx);
+                }
+            } else if !now_hidden {
                 self.surfaces[idx].revealed_from_edge = false;
                 if was_hidden {
                     let ms = self.slide_ms(SHOW_SLIDE_MS);
@@ -2152,6 +2283,8 @@ impl BarApp {
                 let keep_visible = self.surfaces[idx].tracking_leave || self.surface_kept_up(idx);
                 if keep_visible {
                     self.surfaces[idx].revealed_from_edge = true;
+                } else if newborn {
+                    self.surfaces[idx].slide_anim.set_immediate(0.0);
                 } else {
                     // Active window maximized: slide down immediately in ~100 ms.
                     let ms = self.slide_ms(HIDE_MAXIMIZE_SLIDE_MS);
@@ -2161,10 +2294,12 @@ impl BarApp {
             }
         }
         // Only this surface's own menu / preview (or Alt+Tab) keep it raised:
-        // a menu on another screen never lifts this one.
-        let want_visible = !self.surfaces[idx].hidden_by_maximized
-            || self.surfaces[idx].revealed_from_edge
-            || self.surface_brought_up(idx);
+        // a menu on another screen never lifts this one. Over a game, nothing does.
+        let want_visible = bar_wanted(
+            self.surfaces[idx].under_fullscreen,
+            self.surfaces[idx].hidden_by_maximized,
+            self.surfaces[idx].revealed_from_edge || self.surface_brought_up(idx),
+        );
         if want_visible && self.surfaces[idx].hidden_by_maximized {
             // Only a revealed bar is hidden again once nothing holds it up.
             self.surfaces[idx].revealed_from_edge = true;
@@ -2242,7 +2377,8 @@ impl BarApp {
         if full_sync && let Some(appbar) = &mut surface.appbar {
             if self.config.bar.hide_over_maximized {
                 appbar.clear_reservation(MSG_APPBAR);
-            } else {
+            } else if !surface.under_fullscreen {
+                // Never with a game in front: Windows would rearrange its screen.
                 let reserve = (layout.reserved_height() * monitor.scale).ceil() as i32;
                 if reserve > 0 {
                     let edge = match layout.position {
@@ -2256,12 +2392,13 @@ impl BarApp {
         }
 
         // Reposition only when the rectangle changed; a full refresh just
-        // re-asserts the topmost order without moving anything.
+        // re-asserts the topmost order without moving anything. A bar that is
+        // going away, or already gone, is never placed: that would raise it.
         let rect = (x_px, y_px, w_px, h_px);
         let show = !should_hide;
         // SAFETY: Positions and shows our own bar surface window.
         unsafe {
-            if surface.placed != Some(rect) {
+            if show && surface.placed != Some(rect) {
                 let _ = SetWindowPos(
                     surface.hwnd,
                     Some(HWND_TOPMOST),
@@ -3087,6 +3224,10 @@ impl BarApp {
         let Some(surface) = self.surfaces.get(surface_idx) else {
             return;
         };
+        // A game may have come in since the pointer stopped on the icon.
+        if pixel_shell::tracker::screen_is_covered_by_fullscreen(surface.monitor.screen) {
+            return;
+        }
         let Some(app) = surface.apps.get(app_idx) else {
             return;
         };
@@ -4825,6 +4966,28 @@ const fn hide_was_lost(revealed: bool, held_up: bool, armed: bool) -> bool {
     revealed && !held_up && !armed
 }
 
+/// Whether a bar is on screen. Over a game never, whatever holds it up.
+const fn bar_wanted(under_fullscreen: bool, hidden: bool, held_up: bool) -> bool {
+    !under_fullscreen && (!hidden || held_up)
+}
+
+/// Whether the bars were made for exactly these screens. The work area does not
+/// count: the bar is placed by the bounds of the whole screen.
+fn same_screens<'a>(
+    bars: impl ExactSizeIterator<Item = (&'a Monitor, bool)>,
+    now: &[(Monitor, bool)],
+) -> bool {
+    !now.is_empty()
+        && bars.len() == now.len()
+        && bars
+            .zip(now)
+            .all(|((bar, bar_primary), (monitor, primary))| {
+                bar.screen == monitor.screen
+                    && bar.scale == monitor.scale
+                    && bar_primary == *primary
+            })
+}
+
 /// Whether a screen gets the invisible strip that brings its hidden bar back.
 const fn wants_edge_strip(hidden: bool, revealed: bool, under_fullscreen: bool) -> bool {
     hidden && !revealed && !under_fullscreen
@@ -5436,6 +5599,7 @@ unsafe extern "system" fn win_event_proc(
         }
         WinEventAction::Foreground => {
             diag::win_event(diag::WE_FOREGROUND);
+            pixel_shell::switcher::note_front(hwnd.0 as isize);
             if pixel_shell::tracker::is_task_switcher(hwnd) {
                 unsafe {
                     let _ = PostMessageW(Some(host_hwnd), MSG_TASK_SWITCHER, WPARAM(0), LPARAM(0));
@@ -6088,6 +6252,7 @@ unsafe extern "system" fn host_wndproc(
                                 let _ = app.request_taskbar(true);
                             }
                         }
+                        TIMER_SCREENS => app.on_screens_settled(),
                         TIMER_FULLSCREEN => {
                             unsafe {
                                 let _ = KillTimer(Some(app.host_hwnd), TIMER_FULLSCREEN);
@@ -6143,10 +6308,7 @@ unsafe extern "system" fn host_wndproc(
                 if let Ok(mut guard) = slot.try_borrow_mut()
                     && let Some(app) = guard.as_mut()
                 {
-                    app.rebuild_or_give_back();
-                    // Screens may have come or gone: the islands and the wallpaper follow.
-                    app.services.apply(&app.config);
-                    app.services.apply_snow(&app.gfx, &app.config.island);
+                    app.on_display_changed();
                 }
             });
             LRESULT(0)
@@ -6407,7 +6569,7 @@ unsafe extern "system" fn surface_wndproc(
                 if let Ok(mut guard) = slot.try_borrow_mut()
                     && let Some(app) = guard.as_mut()
                 {
-                    app.rebuild_or_give_back();
+                    app.on_display_changed();
                 }
             });
             LRESULT(0)
@@ -6447,6 +6609,48 @@ mod tests {
         // Closed a while ago, or never open: the click opens it.
         assert!(!super::press_found_start_open(false, Some(ms(250))));
         assert!(!super::press_found_start_open(false, None));
+    }
+
+    #[test]
+    fn the_timer_of_the_screens_is_not_one_of_the_widgets() {
+        assert!(!extras::Extras::owns_timer(TIMER_SCREENS));
+    }
+
+    #[test]
+    fn nothing_holds_the_bar_up_over_a_game() {
+        assert!(!bar_wanted(true, true, true), "pointer, menu or Alt+Tab");
+        assert!(!bar_wanted(true, false, false));
+        assert!(bar_wanted(false, true, true), "maximized window: the edge");
+        assert!(!bar_wanted(false, true, false));
+        assert!(bar_wanted(false, false, false));
+    }
+
+    #[test]
+    fn only_a_real_change_of_screens_makes_the_bars_again() {
+        let monitor = |right: i32, scale: f32| Monitor {
+            screen: RECT {
+                left: 0,
+                top: 0,
+                right,
+                bottom: 1440,
+            },
+            work_left: 0,
+            work_top: 0,
+            work_right: right,
+            work_bottom: 1440,
+            scale,
+        };
+        let bar = monitor(2560, 1.25);
+        let same = |now: &[(Monitor, bool)]| same_screens([(&bar, true)].into_iter(), now);
+        assert!(same(&[(monitor(2560, 1.25), true)]), "repeated notice");
+        let mut work = monitor(2560, 1.25);
+        work.work_bottom = 1392;
+        assert!(same(&[(work, true)]), "only the work area");
+        assert!(!same(&[(monitor(1920, 1.25), true)]), "resolution");
+        assert!(!same(&[(monitor(2560, 1.0), true)]), "scale");
+        assert!(!same(&[(monitor(2560, 1.25), false)]), "main screen");
+        assert!(!same(&[(monitor(2560, 1.25), true); 2]), "one more screen");
+        assert!(!same(&[]), "no screens between two modes");
     }
 
     #[test]

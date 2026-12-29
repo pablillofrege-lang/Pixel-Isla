@@ -1,5 +1,7 @@
 //! The list of windows the own Alt+Tab shows, and where it shows them.
 
+use std::sync::{Mutex, PoisonError};
+
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::Gdi::{
@@ -8,8 +10,8 @@ use windows::Win32::{
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
-            GCLP_HICON, GetClassLongPtrW, GetCursorPos, HICON, ICON_BIG, ICON_SMALL2, IsIconic,
-            SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+            GA_ROOTOWNER, GCLP_HICON, GetAncestor, GetClassLongPtrW, GetCursorPos, HICON, ICON_BIG,
+            ICON_SMALL2, IsIconic, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
         },
     },
 };
@@ -33,11 +35,61 @@ pub struct SwitchMonitor {
     pub dpi: f32,
 }
 
-/// Windows in the order of Alt+Tab (the one in front first), like the bar lists
+/// Windows that were in front, the last one first.
+static RECENT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+const RECENT_MAX: usize = 64;
+
+/// Remembers that `hwnd` has come to the front. Windows sends a minimized window
+/// to the bottom of the pile, and a game minimizes itself when it is left: by
+/// the pile alone, going back to it would take a trip through the whole list.
+pub fn note_front(hwnd: isize) {
+    let hwnd = card_of(hwnd);
+    if hwnd != 0 {
+        let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+        to_front(&mut recent, hwnd);
+    }
+}
+
+/// The window whose card stands for `hwnd`: a dialog has none, its app's does.
+#[must_use]
+pub fn card_of(hwnd: isize) -> isize {
+    if hwnd == 0 || tracker::is_listed_app_window(hwnd) {
+        return hwnd;
+    }
+    // SAFETY: Read-only query on a window handle.
+    let owner = unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOTOWNER) };
+    if owner.is_invalid() {
+        hwnd
+    } else {
+        owner.0 as isize
+    }
+}
+
+fn to_front(recent: &mut Vec<isize>, hwnd: isize) {
+    recent.retain(|&other| other != hwnd);
+    recent.insert(0, hwnd);
+    recent.truncate(RECENT_MAX);
+}
+
+/// The most recently used first; the ones never seen in front keep their order, last.
+fn by_use(recent: &[isize], hwnd: isize) -> usize {
+    recent
+        .iter()
+        .position(|&seen| seen == hwnd)
+        .unwrap_or(usize::MAX)
+}
+
+/// Windows in the order of Alt+Tab (the last used first), like the bar lists
 /// them: real app windows only, minimized ones included.
 #[must_use]
 pub fn list() -> Vec<SwitchWindow> {
-    tracker::switcher_windows()
+    note_front(tracker::foreground_window());
+    let mut windows = tracker::switcher_windows();
+    {
+        let recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+        windows.sort_by_key(|hwnd| by_use(&recent, hwnd.0 as isize));
+    }
+    windows
         .into_iter()
         .map(|hwnd| {
             let raw = hwnd.0 as isize;
@@ -116,6 +168,21 @@ pub fn monitor() -> Option<SwitchMonitor> {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_game_minimized_on_leaving_is_still_the_next_one() {
+        let (game, desk, old, never) = (1, 2, 3, 4);
+        let mut recent = Vec::new();
+        for hwnd in [old, game, desk] {
+            to_front(&mut recent, hwnd);
+        }
+        // The pile has the game at the bottom.
+        let mut pile = [desk, never, old, game];
+        pile.sort_by_key(|&hwnd| by_use(&recent, hwnd));
+        assert_eq!(pile, [desk, game, old, never]);
+        to_front(&mut recent, game);
+        assert_eq!(recent, [game, desk, old], "no repeats");
+    }
 
     #[test]
     fn the_list_has_only_titled_windows_and_the_monitor_is_found() {

@@ -92,6 +92,8 @@ pub struct AltTabKeys {
     session: bool,
     /// Something was swallowed while Alt was down: its release needs the mask key.
     tainted: bool,
+    /// Windows' own switcher has this press of Alt: every Tab goes to it.
+    native: bool,
     /// Bit per swallowed virtual key (all of ours are below 64), so its key-up
     /// is swallowed too.
     swallowed: u64,
@@ -113,6 +115,7 @@ impl AltTabKeys {
             alt_down: false,
             session: false,
             tainted: false,
+            native: false,
             swallowed: 0,
         }
     }
@@ -124,6 +127,13 @@ impl AltTabKeys {
     /// The interface closed the switcher by itself (a click, or a failure).
     pub fn session_ended(&mut self) {
         self.session = false;
+    }
+
+    /// Windows' own switcher takes over until Alt is released: ours must not
+    /// open on top of it with the next Tab.
+    pub fn give_to_windows(&mut self) {
+        self.session = false;
+        self.native = self.alt_down;
     }
 
     #[must_use]
@@ -141,7 +151,6 @@ impl AltTabKeys {
 
     /// `enabled`: the setting and no other island. `held`: physical state read from
     /// the system, which also catches an Alt release on a secure desktop (Win+L).
-    /// `blocked`: asked only when a session would open (a full-screen game).
     #[must_use]
     pub fn on_key(
         &mut self,
@@ -150,14 +159,16 @@ impl AltTabKeys {
         injected: bool,
         held: Held,
         enabled: bool,
-        blocked: impl FnOnce() -> bool,
     ) -> AltTabAction {
         // Our own injected keys (the mask, the fallback Tab) never recurse.
         if injected {
             return AltTabAction::Pass;
         }
         // Alt released somewhere we did not see: forget everything.
-        if !held.alt && !is_alt(vk) && (self.alt_down || self.session || self.tainted) {
+        if !held.alt
+            && !is_alt(vk)
+            && (self.alt_down || self.session || self.tainted || self.native)
+        {
             let was_open = self.session;
             self.reset();
             if was_open {
@@ -175,6 +186,7 @@ impl AltTabKeys {
                 return AltTabAction::Pass;
             }
             self.alt_down = false;
+            self.native = false;
             if self.session {
                 self.session = false;
                 self.tainted = false;
@@ -192,6 +204,13 @@ impl AltTabKeys {
             self.swallowed &= !bit(vk);
             return AltTabAction::Swallow(None);
         }
+        if self.native {
+            if is_down {
+                // Let through (a repeat of the Tab we swallowed): so is its release.
+                self.swallowed &= !bit(vk);
+            }
+            return AltTabAction::Pass;
+        }
         // A press that is let through is no longer ours: its release must go through too.
         if is_down && !(self.session || enabled && held.alt && !held.ctrl && !held.win) {
             self.swallowed &= !bit(vk);
@@ -204,8 +223,6 @@ impl AltTabKeys {
             VK_TAB => {
                 if self.session {
                     Some(AltTabCommand::Step(if held.shift { -1 } else { 1 }))
-                } else if blocked() {
-                    return AltTabAction::Pass;
                 } else {
                     self.session = true;
                     Some(AltTabCommand::Open {
@@ -250,7 +267,7 @@ mod tests {
     };
 
     fn key(m: &mut AltTabKeys, vk: u32, down: bool, held: Held) -> AltTabAction {
-        m.on_key(vk, down, false, held, true, || false)
+        m.on_key(vk, down, false, held, true)
     }
 
     #[test]
@@ -319,24 +336,67 @@ mod tests {
     }
 
     #[test]
-    fn a_game_in_full_screen_keeps_the_windows_alt_tab() {
+    fn once_given_to_windows_every_tab_is_its_own_until_alt_is_released() {
         let mut m = AltTabKeys::default();
         key(&mut m, VK_LMENU, true, ALT);
-        let action = m.on_key(VK_TAB, true, false, ALT, true, || true);
-        assert_eq!(action, AltTabAction::Pass);
-        assert!(!m.session_active());
-        // And Alt's release is not masked: Windows saw a normal Alt+Tab.
-        assert_eq!(key(&mut m, VK_LMENU, false, NONE), AltTabAction::Pass);
+        key(&mut m, VK_TAB, true, ALT);
+        m.give_to_windows();
+        // The release of the Tab we swallowed still goes nowhere.
+        assert_eq!(key(&mut m, VK_TAB, false, ALT), AltTabAction::Swallow(None));
+        assert_eq!(key(&mut m, VK_TAB, true, ALT), AltTabAction::Pass);
+        assert_eq!(key(&mut m, VK_TAB, false, ALT), AltTabAction::Pass);
+        key(&mut m, VK_LMENU, false, NONE);
+        // The next Alt+Tab is ours again.
+        key(&mut m, VK_LMENU, true, ALT);
+        assert_eq!(
+            key(&mut m, VK_TAB, true, ALT),
+            AltTabAction::Swallow(Some(AltTabCommand::Open { backwards: false }))
+        );
+    }
+
+    #[test]
+    fn a_tab_still_held_when_given_to_windows_is_released_there_too() {
+        let mut m = AltTabKeys::default();
+        key(&mut m, VK_LMENU, true, ALT);
+        key(&mut m, VK_TAB, true, ALT);
+        m.give_to_windows();
+        assert_eq!(key(&mut m, VK_TAB, true, ALT), AltTabAction::Pass);
+        assert_eq!(key(&mut m, VK_TAB, false, ALT), AltTabAction::Pass);
+    }
+
+    #[test]
+    fn with_both_alt_keys_down_releasing_one_keeps_windows_switcher() {
+        let mut m = AltTabKeys::default();
+        key(&mut m, VK_LMENU, true, NONE);
+        key(&mut m, VK_RMENU, true, ALT);
+        m.give_to_windows();
+        key(&mut m, VK_LMENU, false, ALT);
+        assert_eq!(key(&mut m, VK_TAB, true, ALT), AltTabAction::Pass);
+    }
+
+    #[test]
+    fn given_to_windows_after_alt_was_released_leaves_nothing_behind() {
+        let mut m = AltTabKeys::default();
+        key(&mut m, VK_LMENU, true, ALT);
+        key(&mut m, VK_TAB, true, ALT);
+        key(&mut m, VK_TAB, false, ALT);
+        key(&mut m, VK_LMENU, false, NONE);
+        m.give_to_windows();
+        key(&mut m, VK_LMENU, true, ALT);
+        assert!(matches!(
+            key(&mut m, VK_TAB, true, ALT),
+            AltTabAction::Swallow(Some(AltTabCommand::Open { .. }))
+        ));
     }
 
     #[test]
     fn disabled_injected_and_modified_chords_pass() {
         let mut m = AltTabKeys::default();
         key(&mut m, VK_LMENU, true, ALT);
-        let action = m.on_key(VK_TAB, true, false, ALT, false, || false);
+        let action = m.on_key(VK_TAB, true, false, ALT, false);
         assert_eq!(action, AltTabAction::Pass);
         // Our own injected Tab (fallback to the Windows switcher) is ignored.
-        let action = m.on_key(VK_TAB, true, true, ALT, true, || false);
+        let action = m.on_key(VK_TAB, true, true, ALT, true);
         assert_eq!(action, AltTabAction::Pass);
         assert!(!m.session_active());
         // Ctrl+Alt+Tab and Win+Alt+Tab are Windows'.
@@ -394,7 +454,7 @@ mod tests {
                     self.down.contains(&k)
                 }
             });
-            let action = m.on_key(vk, down, false, held, true, || false);
+            let action = m.on_key(vk, down, false, held, true);
             if down {
                 self.down.insert(vk);
             } else {

@@ -18,7 +18,7 @@
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -98,6 +98,19 @@ pub enum KeyAction {
     MaskAndToggleStart,
     /// Pass Win-up through after injecting the no-op mask key (e.g. after `Win+1`).
     MaskOnly,
+}
+
+/// Whether a press of the Windows key belongs to Windows' own Start: over a game
+/// or anything else in full screen, like Alt+Tab (ours throws a game out of
+/// exclusive full screen, and fights for the focus with one that minimizes
+/// itself), and the next press, which closes the Start opened that way.
+#[must_use]
+fn start_is_for_windows(
+    over_game: bool,
+    opened_over_game: bool,
+    windows_start_in_front: impl FnOnce() -> bool,
+) -> bool {
+    over_game || (opened_over_game && windows_start_in_front())
 }
 
 /// Pure, unit-tested state machine for the Windows key hook.
@@ -407,6 +420,12 @@ pub fn unlock_foreground_with_alt() {
         SendInput(&inputs, size_of::<INPUT>() as i32);
     }
 }
+/// The current press of the Windows key is left to Windows' own Start.
+static WIN_FOR_WINDOWS: AtomicBool = AtomicBool::new(false);
+/// That press found a game in front.
+static WIN_OVER_GAME: AtomicBool = AtomicBool::new(false);
+/// Windows' Start was opened over a game: the next press may be to close it.
+static WINDOWS_START_OPENED: AtomicBool = AtomicBool::new(false);
 static MACHINE: Mutex<WinKeyMachine> = Mutex::new(WinKeyMachine {
     lwin_down: false,
     rwin_down: false,
@@ -432,22 +451,39 @@ pub fn alt_tab_session_ended() {
     }
 }
 
-/// The switcher could not open: give Windows the Alt+Tab that was swallowed.
-/// Alt is still physically down, so one injected Tab (which the hook ignores)
-/// opens the native switcher.
+/// The switcher could not open, or must not: give Windows the Alt+Tab that was
+/// swallowed, and the following Tabs while Alt stays down.
 pub fn alt_tab_fall_back_to_windows() {
-    alt_tab_session_ended();
-    alt_tab_fall_back_to_windows_raw();
+    if let Ok(mut m) = ALT_MACHINE.lock() {
+        m.give_to_windows();
+    }
+    // Answered here: the heartbeat must not send it a second time.
+    LAST_ALT_TAB.store(usize::MAX, Ordering::Release);
+    alt_tab_fall_back_to_windows_raw(alt_is_held());
 }
 
-fn alt_tab_fall_back_to_windows_raw() {
-    let inputs = [
-        key_input(VIRTUAL_KEY(0x09), false),
-        key_input(VIRTUAL_KEY(0x09), true),
-    ];
-    // SAFETY: Stack array lives for the duration of SendInput.
+/// The keys that open Windows' switcher (the hook ignores them). With Alt still
+/// down, a Tab is enough; if it was released meanwhile, a lone Tab would land in
+/// the game, so the whole Alt+Tab is sent.
+fn fall_back_inputs(alt_held: bool) -> Vec<INPUT> {
+    let tab = VIRTUAL_KEY(0x09);
+    let mut inputs = vec![key_input(tab, false), key_input(tab, true)];
+    if !alt_held {
+        inputs.insert(0, key_input(VK_MENU, false));
+        inputs.push(key_input(VK_MENU, true));
+    }
+    inputs
+}
+
+fn alt_is_held() -> bool {
+    // SAFETY: Reads the key state.
+    unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 }
+}
+
+fn alt_tab_fall_back_to_windows_raw(alt_held: bool) {
+    // SAFETY: The inputs outlive the call.
     unsafe {
-        SendInput(&inputs, size_of::<INPUT>() as i32);
+        SendInput(&fall_back_inputs(alt_held), size_of::<INPUT>() as i32);
     }
 }
 
@@ -480,70 +516,75 @@ pub const fn alt_tab_command(code: usize) -> Option<AltTabCommand> {
 }
 
 /// How long the interface may take to answer a command before the hook gives
-/// the Alt+Tab back to Windows.
-const HEARTBEAT_TIMEOUT_MS: u64 = 250;
+/// the Alt+Tab back to Windows. Entering or leaving a full-screen game keeps it
+/// busy for up to 420 ms (measured): late, but not stuck.
+const HEARTBEAT_TIMEOUT_MS: u64 = 1000;
 
 /// Heartbeat between the hook thread and the interface thread: every command
 /// posted is counted, every command the interface handles is counted. If the
 /// oldest unanswered command is too old, the interface is stuck.
-pub struct Heartbeat {
-    posted: AtomicU64,
-    handled: AtomicU64,
-    /// Instant (ms, never 0) of the oldest unanswered command.
-    pending_since: AtomicU64,
+///
+/// One lock, held for a few instructions: with separate atomics, an answer
+/// crossing a new command could leave it unwatched, or the switcher off for good.
+pub struct Heartbeat(Mutex<Beat>);
+
+struct Beat {
+    unanswered: u64,
+    /// Instant (ms) of the oldest unanswered command.
+    pending_since: u64,
     /// The interface was found stuck: the hook lets everything through until
     /// the stale commands are drained.
-    hung: AtomicBool,
+    hung: bool,
 }
 
 impl Heartbeat {
     pub const fn new() -> Self {
-        Self {
-            posted: AtomicU64::new(0),
-            handled: AtomicU64::new(0),
-            pending_since: AtomicU64::new(0),
-            hung: AtomicBool::new(false),
-        }
+        Self(Mutex::new(Beat {
+            unanswered: 0,
+            pending_since: 0,
+            hung: false,
+        }))
+    }
+
+    fn beat(&self) -> std::sync::MutexGuard<'_, Beat> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The hook is about to post a command at now ms.
     pub fn posting(&self, now: u64) {
-        if self.posted.load(Ordering::Acquire) == self.handled.load(Ordering::Acquire) {
-            self.pending_since.store(now.max(1), Ordering::Release);
+        let mut beat = self.beat();
+        if beat.unanswered == 0 {
+            beat.pending_since = now;
         }
-        self.posted.fetch_add(1, Ordering::AcqRel);
+        beat.unanswered += 1;
     }
 
     /// The interface handled one command. Returns `true` when it is stale (it
     /// was posted before the hook gave up on the interface): it must not act.
     pub fn handled(&self) -> bool {
-        let stale = self.hung.load(Ordering::Acquire);
-        let handled = self.handled.fetch_add(1, Ordering::AcqRel) + 1;
-        if handled >= self.posted.load(Ordering::Acquire) {
-            self.pending_since.store(0, Ordering::Release);
-            self.hung.store(false, Ordering::Release);
+        let mut beat = self.beat();
+        let stale = beat.hung;
+        beat.unanswered = beat.unanswered.saturating_sub(1);
+        if beat.unanswered == 0 {
+            beat.hung = false;
         }
         stale
     }
 
     /// Whether the interface is stuck at now ms. Marks it so the first time.
     pub fn is_stuck(&self, now: u64) -> bool {
-        if self.hung.load(Ordering::Acquire) {
-            return true;
+        let mut beat = self.beat();
+        if beat.unanswered > 0 && now.saturating_sub(beat.pending_since) > HEARTBEAT_TIMEOUT_MS {
+            beat.hung = true;
         }
-        let since = self.pending_since.load(Ordering::Acquire);
-        let late = since != 0
-            && self.posted.load(Ordering::Acquire) != self.handled.load(Ordering::Acquire)
-            && now.saturating_sub(since) > HEARTBEAT_TIMEOUT_MS;
-        if late {
-            self.hung.store(true, Ordering::Release);
-        }
-        late
+        beat.hung
     }
 
     /// Stuck and already reported (the hook lets keys through).
     pub fn is_hung(&self) -> bool {
-        self.hung.load(Ordering::Acquire)
+        self.beat().hung
     }
 }
 
@@ -568,7 +609,7 @@ pub fn alt_tab_command_received() -> bool {
 /// hook gives the Alt+Tab back to Windows: one injected Tab (Alt is still down)
 /// opens the native switcher, and the hook stops swallowing until the
 /// interface answers again. Called with each key and from a timer.
-fn check_heartbeat() -> bool {
+fn check_heartbeat(alt_held: bool) -> bool {
     if HEARTBEAT.is_hung() {
         return true;
     }
@@ -577,19 +618,27 @@ fn check_heartbeat() -> bool {
     }
     let was_open = ALT_MACHINE.lock().is_ok_and(|mut m| {
         let open = m.session_active();
-        m.reset();
+        m.give_to_windows();
         open
     });
+    // Alt already released, with the switch itself still waiting: a quick
+    // Alt+Tab that was swallowed and would be lost.
+    let unanswered_switch =
+        LAST_ALT_TAB.swap(usize::MAX, Ordering::AcqRel) == alt_tab_code(AltTabCommand::Commit);
     pixel_shell::log::line("Alt+Tab: la interfaz no responde; vuelve el Alt+Tab de Windows");
-    if was_open {
-        alt_tab_fall_back_to_windows_raw();
+    if was_open || unanswered_switch {
+        alt_tab_fall_back_to_windows_raw(alt_held);
     }
     true
 }
 
+/// Code of the last command posted.
+static LAST_ALT_TAB: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 fn post_alt_tab(command: AltTabCommand) {
     let host = HOOK_HOST.load(Ordering::Acquire);
     if host != 0 {
+        LAST_ALT_TAB.store(alt_tab_code(command), Ordering::Release);
         HEARTBEAT.posting(now_ms());
         // SAFETY: Asynchronous notification to the coordinator window.
         unsafe {
@@ -669,7 +718,7 @@ impl KeyboardHook {
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                     if msg.message == WM_TIMER {
                         if ALT_TAB_FLAG.load(Ordering::Acquire) {
-                            check_heartbeat();
+                            check_heartbeat(alt_is_held());
                         }
                     } else if msg.message == MSG_HOOK_REINSTALL {
                         unsafe {
@@ -788,24 +837,23 @@ fn held_keys(vk: u32) -> Held {
 /// Feeds the own Alt+Tab. `Some` when the event must not go further.
 fn alt_tab_key(vk: u32, is_down: bool, injected: bool) -> Option<LRESULT> {
     let enabled = ALT_TAB_FLAG.load(Ordering::Acquire);
-    if check_heartbeat() {
-        return None;
-    }
+    let held = held_keys(vk);
+    let is_alt = matches!(vk, 0x12 | 0xA4 | 0xA5);
+    // `held` leaves out the Alt of this very event.
+    let hung = check_heartbeat(held.alt || is_alt && is_down);
     let Ok(mut machine) = ALT_MACHINE.try_lock() else {
         return None;
     };
+    if hung {
+        // Windows' switcher until the interface answers. The machine still sees
+        // every key, so what was swallowed stays paired with its release.
+        machine.give_to_windows();
+    }
     // A disabled switcher with nothing pending costs nothing.
     if !enabled && !machine.pending() && !injected && vk != 0x12 && vk != 0xA4 && vk != 0xA5 {
         return None;
     }
-    let action = machine.on_key(
-        vk,
-        is_down,
-        injected,
-        held_keys(vk),
-        enabled,
-        pixel_shell::tracker::foreground_is_fullscreen_app,
-    );
+    let action = machine.on_key(vk, is_down, injected, held, enabled);
     drop(machine);
     match action {
         AltTabAction::Pass => None,
@@ -857,6 +905,23 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     & 0x8000)
                     != 0
             };
+            if is_down
+                && !injected
+                && !win_physically_down
+                && is_win_key(info.vkCode)
+                && OWN_START_FLAG.load(Ordering::Acquire)
+            {
+                let over_game = pixel_shell::tracker::foreground_is_fullscreen_app();
+                // Good for one press only, whatever comes of it.
+                let opened = WINDOWS_START_OPENED.swap(false, Ordering::AcqRel);
+                WIN_FOR_WINDOWS.store(
+                    start_is_for_windows(over_game, opened, || {
+                        pixel_shell::tracker::foreground_class() == "Windows.UI.Core.CoreWindow"
+                    }),
+                    Ordering::Release,
+                );
+                WIN_OVER_GAME.store(over_game, Ordering::Release);
+            }
             let own_start = OWN_START_FLAG.load(Ordering::Acquire);
             let win_num = WIN_NUMBER_FLAG.load(Ordering::Acquire);
 
@@ -875,6 +940,16 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 )
             } else {
                 (KeyAction::Pass, true)
+            };
+            let action = if action == KeyAction::MaskAndToggleStart
+                && WIN_FOR_WINDOWS.load(Ordering::Acquire)
+            {
+                // A press on its own (not Win+1): Windows' Start opens, or closes.
+                WINDOWS_START_OPENED
+                    .store(WIN_OVER_GAME.load(Ordering::Acquire), Ordering::Release);
+                KeyAction::Pass
+            } else {
+                action
             };
             // First Win-down of a press: remember who is in front right now.
             if is_down && !injected && !win_physically_down && is_win_key(info.vkCode) {
@@ -952,6 +1027,14 @@ mod tests {
     use super::*;
 
     const LWIN: u32 = VK_LWIN.0 as u32;
+
+    #[test]
+    fn over_a_game_the_windows_key_is_for_windows_until_its_start_closes() {
+        assert!(start_is_for_windows(true, false, || false), "opens it");
+        assert!(start_is_for_windows(false, true, || true), "closes it");
+        assert!(!start_is_for_windows(false, true, || false), "back at work");
+        assert!(!start_is_for_windows(false, false, || true), "ours");
+    }
 
     #[test]
     fn solo_win_tap_toggles_own_start_without_breaking_win_combos() {
@@ -1316,6 +1399,26 @@ mod tests {
     }
 
     #[test]
+    fn the_fallback_never_sends_a_lone_tab_without_alt() {
+        // SAFETY: Every input built by `key_input` is a keyboard one.
+        let keys = |held| -> Vec<u16> {
+            fall_back_inputs(held)
+                .iter()
+                .map(|i| unsafe { i.Anonymous.ki.wVk.0 })
+                .collect()
+        };
+        assert_eq!(keys(true), [0x09, 0x09]);
+        assert_eq!(keys(false), [VK_MENU.0, 0x09, 0x09, VK_MENU.0]);
+    }
+
+    #[test]
+    fn heartbeat_outlives_the_busy_time_of_a_game_taking_the_screen() {
+        let hb = Heartbeat::new();
+        hb.posting(1000);
+        assert!(!hb.is_stuck(1000 + 420), "measured: up to 420 ms");
+    }
+
+    #[test]
     fn heartbeat_detects_a_stuck_interface_and_drops_stale_commands() {
         let hb = Heartbeat::new();
         // Answered in time: never stuck.
@@ -1326,8 +1429,9 @@ mod tests {
         // Not answered: stuck after the timeout, once.
         hb.posting(6000);
         hb.posting(6010);
-        assert!(!hb.is_stuck(6200));
-        assert!(hb.is_stuck(6300));
+        // Busy while a game takes or leaves the screen: late, not stuck.
+        assert!(!hb.is_stuck(6000 + HEARTBEAT_TIMEOUT_MS));
+        assert!(hb.is_stuck(6001 + HEARTBEAT_TIMEOUT_MS));
         assert!(hb.is_hung());
         // The late answers are stale until everything is drained.
         assert!(hb.handled());

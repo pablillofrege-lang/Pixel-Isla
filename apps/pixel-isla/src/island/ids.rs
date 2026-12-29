@@ -55,6 +55,7 @@ pub const TIMER_COVER_RETRY: usize = 8;
 pub const TIMER_SAVE_PANEL: usize = 9;
 pub const TIMER_METAL: usize = 10;
 pub const TIMER_FILE_DRAG: usize = 11;
+pub const TIMER_SCREENS: usize = 12;
 pub const TIMER_PROGRESS: usize = 20;
 pub const TIMER_VOLUME_LABEL: usize = 21;
 pub const TIMER_USAGE: usize = 30;
